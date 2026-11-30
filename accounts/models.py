@@ -31,6 +31,9 @@ class User(AbstractUser):
         null=True,
         help_text='Your location (city, country, etc.)'
     )
+    pronouns = models.CharField(max_length=24, blank=True, default='')
+    show_location = models.BooleanField(default=True)
+    show_rating_spread = models.BooleanField(default=True)
     avatar = models.ImageField(
         upload_to='avatars/',
         blank=True,

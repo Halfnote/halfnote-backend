@@ -317,3 +317,51 @@ class OnboardingStepTests(TestCase):
         albums = APIClient().get('/api/music/onboarding/albums/').data['albums']
         self.assertEqual([a['discogs_id'] for a in albums], [ONBOARDING_DISCOGS_IDS[0]])
         self.assertEqual(set(albums[0]), {'discogs_id', 'title', 'artist', 'year', 'cover_url'})
+
+
+class ProfileTests(TestCase):
+    def setUp(self):
+        self.owner = User.objects.create_user(username='juno', password='x', onboarded_at=timezone.now(), location='Greenpoint, NY')
+        self.client = APIClient()
+        self.client.force_authenticate(self.owner)
+        albums = [Album.objects.create(title=f'A{i}', artist='X', discogs_id=str(i)) for i in range(4)]
+        for album, rating in zip(albums, [9, 9, 3, None]):
+            Review.objects.create(album=album, user=self.owner, rating=rating, headline='h')
+
+    def others_view(self):
+        viewer = APIClient()
+        viewer.force_authenticate(User.objects.create_user(username='mara', password='x'))
+        return viewer.get('/api/accounts/users/juno/').data
+
+    def test_new_fields_round_trip(self):
+        body = {'pronouns': 'she/they', 'show_location': False, 'show_rating_spread': False}
+        self.assertEqual(self.client.put('/api/accounts/profile/', body, format='json').status_code, 200)
+        data = self.client.get('/api/accounts/profile/').data
+        self.assertEqual({k: data[k] for k in body}, body)
+
+    def test_bio_limit(self):
+        self.assertEqual(self.client.put('/api/accounts/profile/', {'bio': 'x' * 60}, format='json').status_code, 200)
+        response = self.client.put('/api/accounts/profile/', {'bio': 'x' * 61}, format='json')
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('bio', response.data['fields'])
+        self.assertEqual(self.client.put('/api/accounts/profile/', {'pronouns': 'x' * 25}, format='json').status_code, 400)
+
+    def test_rating_counts_skip_unrated(self):
+        counts = self.others_view()['rating_counts']
+        self.assertEqual(counts, [0, 0, 1, 0, 0, 0, 0, 0, 2, 0])
+
+    def test_switched_off_fields_hidden_from_everyone_but_the_owner(self):
+        self.client.put('/api/accounts/profile/', {'show_location': False, 'show_rating_spread': False}, format='json')
+        theirs = self.others_view()
+        anon = APIClient().get('/api/accounts/users/juno/').data
+        for data in (theirs, anon):
+            self.assertIsNone(data['location'])
+            self.assertIsNone(data['rating_counts'])
+        for data in (self.client.get('/api/accounts/profile/').data, self.client.get('/api/accounts/users/juno/').data):
+            self.assertEqual(data['location'], 'Greenpoint, NY')
+            self.assertEqual(sum(data['rating_counts']), 3)
+
+    def test_switched_on_fields_visible_to_others(self):
+        theirs = self.others_view()
+        self.assertEqual(theirs['location'], 'Greenpoint, NY')
+        self.assertEqual(sum(theirs['rating_counts']), 3)
