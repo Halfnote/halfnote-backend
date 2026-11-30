@@ -365,3 +365,18 @@ class ProfileTests(TestCase):
         theirs = self.others_view()
         self.assertEqual(theirs['location'], 'Greenpoint, NY')
         self.assertEqual(sum(theirs['rating_counts']), 3)
+
+
+class FollowListTests(TestCase):
+    def test_follow_lists_page_in_username_order(self):
+        star = User.objects.create_user(username='star', password='x')
+        names = ['dee', 'abe', 'eve', 'cal', 'bob']
+        for name in names:
+            fan = APIClient()
+            fan.force_authenticate(User.objects.create_user(username=name, password='x'))
+            self.assertEqual(fan.post('/api/accounts/users/star/follow/').status_code, 200)
+            star.following.add(User.objects.get(username=name))
+
+        for kind in ('followers', 'following'):
+            pages = [APIClient().get(f'/api/accounts/users/star/{kind}/?offset={o}&limit=2').data for o in (0, 2, 4)]
+            self.assertEqual([p['username'] for page in pages for p in page], sorted(names), kind)
