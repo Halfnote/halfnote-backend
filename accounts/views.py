@@ -334,7 +334,7 @@ def user_followers(request, username):
     limit = min(int(request.GET.get("limit", 20)), 50)  # Cap at 50 items
 
     # Optimized query with prefetching (avatar is an ImageField, not relational)
-    followers = user.followers.prefetch_related("followers", "following")[
+    followers = user.followers.order_by("username").prefetch_related("followers", "following")[
         offset : offset + limit
     ]
 
@@ -356,7 +356,7 @@ def user_following(request, username):
     limit = min(int(request.GET.get("limit", 20)), 50)  # Cap at 50 items
 
     # Optimized query with prefetching (avatar is an ImageField, not relational)
-    following = user.following.prefetch_related("followers", "following")[
+    following = user.following.order_by("username").prefetch_related("followers", "following")[
         offset : offset + limit
     ]
 
