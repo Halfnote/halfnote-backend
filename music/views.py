@@ -99,14 +99,14 @@ def local_album_results(query):
 @permission_classes([AllowAny])
 def search(request):
     """Search Discogs for albums, plus matching albums from our database (which still answer when Discogs fails)."""
-    query = request.GET.get('q')
+    query = ' '.join(request.GET.get('q', '').split()).lower()
     if not query:
         return Response({'error': 'Query parameter required'}, status=400)
 
     try:
         cache_key = f'search_{hashlib.md5(query.encode()).hexdigest()}'
         discogs_results = cache.get(cache_key)
-        cached = bool(discogs_results)
+        cached = discogs_results is not None
         if not cached:
             discogs_results = discogs_album_results(query)
             if discogs_results is not None:
