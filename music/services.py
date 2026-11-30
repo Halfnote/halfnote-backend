@@ -3,8 +3,23 @@ import logging
 import time
 from typing import List, Dict, Optional, Any
 from django.conf import settings
+from django.core.cache import cache
 
 logger = logging.getLogger(__name__)
+
+DISCOGS_CALLS_PER_MINUTE = 55
+
+
+def spend_discogs_call():
+    minute = int(time.time() // 60)
+    key = f'discogs_calls_{minute}'
+    cache.add(key, 0, 120)
+    try:
+        count = cache.incr(key) or 0
+    except ValueError:
+        return True
+    return count + (cache.get(f'discogs_calls_{minute - 1}') or 0) <= DISCOGS_CALLS_PER_MINUTE
+
 
 class ExternalMusicService:
     def __init__(self):
@@ -48,6 +63,7 @@ class ExternalMusicService:
 
         url = f"{self.base_url}/{endpoint}"
         logger.info(f"Making Discogs API request to: {url}")
+        spend_discogs_call()
 
         try:
             response = requests.get(url, params=params, headers=headers, timeout=(2, 10))

@@ -7,6 +7,7 @@ import hashlib
 import re
 import logging
 import requests
+import time
 from collections import defaultdict
 from datetime import datetime, timedelta
 from django.conf import settings
@@ -17,10 +18,11 @@ from django.db.models import Count, Exists, Max, OuterRef, Q
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from rest_framework import status
-from rest_framework.decorators import api_view, permission_classes
+from rest_framework.decorators import api_view, permission_classes, throttle_classes
 from rest_framework.pagination import CursorPagination
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
+from rest_framework.throttling import UserRateThrottle
 
 from .models import fill_songs, latest_rated_average, RecentlyViewedAlbum, Song, Album, Review, Genre, Activity, ReviewLike, Comment, List, ListItem, ListLike, Artist, OnThisDay
 from .serializers import (
@@ -30,7 +32,7 @@ from .serializers import (
 )
 from accounts.serializers import UserSerializer
 from .onboarding import ONBOARDING_DISCOGS_IDS
-from .services import ExternalMusicService
+from .services import ExternalMusicService, spend_discogs_call
 
 User = get_user_model()
 
@@ -42,7 +44,10 @@ logger = logging.getLogger(__name__)
 # ============================================================================
 
 def search_discogs(query):
-    """Discogs master search hits, or None when Discogs failed (429, timeout, outage)."""
+    """Discogs master search hits, or None when Discogs failed (429, timeout, outage) or the minute budget is spent."""
+    if not spend_discogs_call():
+        logger.warning("Discogs search skipped: minute budget spent")
+        return None
     try:
         response = requests.get(
             f"{settings.DISCOGS_API_URL}/database/search",
@@ -67,7 +72,13 @@ def search_discogs(query):
     return response.json().get('results', [])
 
 
-SEARCH_TTL = 60 * 60 * 24
+SEARCH_TTL = 60 * 60 * 24 * 7
+SEARCH_FRESH_FOR = 60 * 60 * 24
+SEARCH_MAX_LENGTH = 100
+
+
+class SearchThrottle(UserRateThrottle):
+    scope = 'search'
 LOCAL_RESULTS_LIMIT = 10
 
 
@@ -97,20 +108,28 @@ def local_album_results(query):
 
 @api_view(['GET'])
 @permission_classes([AllowAny])
+@throttle_classes([SearchThrottle])
 def search(request):
     """Search Discogs for albums, plus matching albums from our database (which still answer when Discogs fails)."""
     query = ' '.join(request.GET.get('q', '').split()).lower()
     if not query:
         return Response({'error': 'Query parameter required'}, status=400)
+    if len(query) > SEARCH_MAX_LENGTH:
+        return Response({'error': f'Query must be at most {SEARCH_MAX_LENGTH} characters'}, status=400)
 
     try:
-        cache_key = f'search_{hashlib.md5(query.encode()).hexdigest()}'
-        discogs_results = cache.get(cache_key)
-        cached = discogs_results is not None
-        if not cached:
-            discogs_results = discogs_album_results(query)
-            if discogs_results is not None:
-                cache.set(cache_key, discogs_results, SEARCH_TTL)
+        cache_key = f'search_v2_{hashlib.md5(query.encode()).hexdigest()}'
+        fetched_at, discogs_results = cache.get(cache_key) or (0, None)
+        outcome = 'hit'
+        if time.time() - fetched_at >= SEARCH_FRESH_FOR:
+            fresh = discogs_album_results(query)
+            if fresh is not None:
+                cache.set(cache_key, (time.time(), fresh), SEARCH_TTL)
+                discogs_results, outcome = fresh, 'miss'
+            else:
+                outcome = 'stale' if discogs_results is not None else 'unavailable'
+        logger.info(f"Search cache {outcome}")
+        cached = outcome in ('hit', 'stale')
         discogs_results = discogs_results or []
         seen = {r['id'] for r in discogs_results}
         results = discogs_results + [r for r in local_album_results(query) if r['id'] not in seen]

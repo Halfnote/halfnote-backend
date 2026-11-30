@@ -12,7 +12,7 @@ from django.utils import timezone
 from rest_framework.test import APIClient
 
 from music.models import Activity, Album, Comment, Genre, OnThisDay, Review, ReviewLike, Song, fill_songs
-from music.services import ExternalMusicService
+from music.services import DISCOGS_CALLS_PER_MINUTE, ExternalMusicService, spend_discogs_call
 
 User = get_user_model()
 
@@ -251,6 +251,72 @@ class SearchCacheTests(TestCase):
             for q in ['Radiohead  OK', 'radiohead ok', '  RADIOHEAD ok ']:
                 self.search(q)
         discogs.assert_called_once_with('radiohead ok')
+
+
+class SearchFreshnessTests(TestCase):
+    def setUp(self):
+        cache.clear()
+        self.now = 1_000_000.0
+        self.enterContext(patch('music.views.time', SimpleNamespace(time=lambda: self.now)))
+
+    def search(self, hits):
+        with patch('music.views.search_discogs', return_value=hits) as discogs:
+            titles = [r['title'] for r in APIClient().get('/api/music/search/', {'q': 'artist'}).json()['results']]
+        return titles, discogs.call_count
+
+    def test_search_within_a_day_is_served_from_cache(self):
+        self.search([{'id': 1, 'title': 'Artist - Old'}])
+        self.now += 23 * 3600
+        self.assertEqual(self.search([{'id': 2, 'title': 'Artist - New'}]), (['Old'], 0))
+
+    def test_search_older_than_a_day_refreshes_from_discogs(self):
+        self.search([{'id': 1, 'title': 'Artist - Old'}])
+        self.now += 2 * 86400
+        self.assertEqual(self.search([{'id': 2, 'title': 'Artist - New'}]), (['New'], 1))
+
+    def test_stale_search_is_served_when_discogs_is_unavailable(self):
+        self.search([{'id': 1, 'title': 'Artist - Old'}])
+        self.now += 2 * 86400
+        self.assertEqual(self.search(None), (['Old'], 1))
+
+
+class SearchAbuseTests(TestCase):
+    def setUp(self):
+        cache.clear()
+        self.enterContext(patch('music.views.search_discogs', return_value=[]))
+
+    def test_one_client_is_throttled_after_30_searches_a_minute(self):
+        client = APIClient()
+        codes = [client.get('/api/music/search/', {'q': f'q{i}'}).status_code for i in range(31)]
+        self.assertEqual(codes[-2:], [200, 429])
+
+    def test_overlong_query_is_rejected(self):
+        self.assertEqual(APIClient().get('/api/music/search/', {'q': 'a' * 101}).status_code, 400)
+
+
+class DiscogsBudgetTests(TestCase):
+    def setUp(self):
+        cache.clear()
+
+    def test_search_skips_discogs_once_the_minute_budget_is_spent_and_still_returns_local_albums(self):
+        Album.objects.create(title='Ours', artist='Artist', discogs_id='1')
+        service = ExternalMusicService()
+        with patch('music.services.requests.get', return_value=SimpleNamespace(raise_for_status=lambda: None, json=lambda: {})):
+            for _ in range(DISCOGS_CALLS_PER_MINUTE):
+                service._make_request('releases/1')
+        with patch('music.views.requests.get') as get:
+            results = APIClient().get('/api/music/search/', {'q': 'artist'}).json()['results']
+        get.assert_not_called()
+        self.assertEqual([r['title'] for r in results], ['Ours'])
+
+    def test_calls_from_the_previous_minute_still_count_early_in_the_next(self):
+        with patch('music.services.time', SimpleNamespace(time=lambda: 60 * 1000 + 59)):
+            for _ in range(DISCOGS_CALLS_PER_MINUTE):
+                spend_discogs_call()
+        with patch('music.services.time', SimpleNamespace(time=lambda: 60 * 1001 + 5)):
+            self.assertFalse(spend_discogs_call())
+        with patch('music.services.time', SimpleNamespace(time=lambda: 60 * 1002 + 5)):
+            self.assertTrue(spend_discogs_call())
 
 
 class SearchLocalAlbumsTests(TestCase):
