@@ -233,6 +233,26 @@ class SearchDiscogsCallTests(TestCase):
         self.assertEqual({r['artist_photo_url'] for r in results}, {None})
 
 
+class SearchCacheTests(TestCase):
+    def setUp(self):
+        cache.clear()
+
+    def search(self, q):
+        return APIClient().get('/api/music/search/', {'q': q})
+
+    def test_empty_discogs_results_are_cached(self):
+        with patch('music.views.search_discogs', return_value=[]) as discogs:
+            self.search('zzzz')
+            self.assertTrue(self.search('zzzz').json()['cached'])
+        discogs.assert_called_once()
+
+    def test_queries_differing_in_case_and_whitespace_share_a_cache_entry(self):
+        with patch('music.views.search_discogs', return_value=[]) as discogs:
+            for q in ['Radiohead  OK', 'radiohead ok', '  RADIOHEAD ok ']:
+                self.search(q)
+        discogs.assert_called_once_with('radiohead ok')
+
+
 class SearchLocalAlbumsTests(TestCase):
     def setUp(self):
         cache.clear()
