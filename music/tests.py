@@ -252,6 +252,48 @@ class SearchCacheTests(TestCase):
                 self.search(q)
         discogs.assert_called_once_with('radiohead ok')
 
+class SearchFreshnessTests(TestCase):
+    def setUp(self):
+        cache.clear()
+        self.now = 1_000_000.0
+        self.enterContext(patch('music.views.time', SimpleNamespace(time=lambda: self.now)))
+
+    def search(self, hits):
+        with patch('music.views.search_discogs', return_value=hits) as discogs:
+            titles = [r['title'] for r in APIClient().get('/api/music/search/', {'q': 'artist'}).json()['results']]
+        return titles, discogs.call_count
+
+    def test_search_within_a_day_is_served_from_cache(self):
+        self.search([{'id': 1, 'title': 'Artist - Old'}])
+        self.now += 23 * 3600
+        self.assertEqual(self.search([{'id': 2, 'title': 'Artist - New'}]), (['Old'], 0))
+
+    def test_search_older_than_a_day_refreshes_from_discogs(self):
+        self.search([{'id': 1, 'title': 'Artist - Old'}])
+        self.now += 2 * 86400
+        self.assertEqual(self.search([{'id': 2, 'title': 'Artist - New'}]), (['New'], 1))
+
+    def test_stale_search_is_served_when_discogs_is_unavailable(self):
+        self.search([{'id': 1, 'title': 'Artist - Old'}])
+        self.now += 2 * 86400
+        self.assertEqual(self.search(None), (['Old'], 1))
+
+
+class DiscogsBudgetTests(TestCase):
+    def setUp(self):
+        cache.clear()
+
+    def test_search_skips_discogs_once_the_minute_budget_is_spent_and_still_returns_local_albums(self):
+        Album.objects.create(title='Ours', artist='Artist', discogs_id='1')
+        service = ExternalMusicService()
+        with patch('music.services.requests.get', return_value=SimpleNamespace(raise_for_status=lambda: None, json=lambda: {})):
+            for _ in range(55):
+                service._make_request('releases/1')
+        with patch('music.views.requests.get') as get:
+            results = APIClient().get('/api/music/search/', {'q': 'artist'}).json()['results']
+        get.assert_not_called()
+        self.assertEqual([r['title'] for r in results], ['Ours'])
+
 
 class SearchLocalAlbumsTests(TestCase):
     def setUp(self):
