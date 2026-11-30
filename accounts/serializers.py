@@ -17,6 +17,7 @@ class UserProfileSerializer(serializers.ModelSerializer):
     most_reviewed_genres = serializers.SerializerMethodField()
     onboarded = serializers.BooleanField(write_only=True, required=False)
     needs_onboarding = serializers.SerializerMethodField()
+    rating_counts = serializers.SerializerMethodField()
 
     class Meta:
         model = User
@@ -24,7 +25,8 @@ class UserProfileSerializer(serializers.ModelSerializer):
             'id', 'username', 'email', 'name', 'display_name',
             'bio', 'location', 'avatar', 'banner', 'favorite_genres', 'most_reviewed_genres',
             'follower_count', 'following_count', 'review_count', 'pinned_reviews', 
-            'favorite_albums', 'is_following', 'is_staff', 'avatar_preset', 'onboarded', 'needs_onboarding'
+            'favorite_albums', 'is_following', 'is_staff', 'avatar_preset', 'onboarded', 'needs_onboarding',
+            'pronouns', 'show_location', 'show_rating_spread', 'rating_counts'
         ]
         read_only_fields = ['id', 'email', 'display_name', 'is_staff']
     
@@ -34,6 +36,13 @@ class UserProfileSerializer(serializers.ModelSerializer):
 
     def get_needs_onboarding(self, obj):
         return obj.onboarded_at is None
+
+    def get_rating_counts(self, obj):
+        counts = [0] * 10
+        rows = Review.objects.filter(user=obj, rating__isnull=False).values('rating').annotate(n=Count('id'))
+        for row in rows:
+            counts[row['rating'] - 1] = row['n']
+        return counts
 
     def get_most_reviewed_genres(self, obj):
         """Get user's most reviewed genres with counts"""
@@ -69,6 +78,12 @@ class UserProfileSerializer(serializers.ModelSerializer):
             ]
         else:
             data['favorite_genres'] = []
+        request = self.context.get('request')
+        if not (request and request.user == instance):
+            if not instance.show_location:
+                data['location'] = None
+            if not instance.show_rating_spread:
+                data['rating_counts'] = None
         return data
     
     def update(self, instance, validated_data):

@@ -244,7 +244,7 @@ def username_available(request):
 def profile(request):
     """Get or update user profile"""
     if request.method == "GET":
-        serializer = UserProfileSerializer(request.user)
+        serializer = UserProfileSerializer(request.user, context={"request": request})
         return Response(serializer.data)
 
     # Handle profile updates
@@ -256,7 +256,7 @@ def profile(request):
     if "banner" in request.FILES:
         data["banner"] = request.FILES["banner"]
 
-    serializer = UserProfileSerializer(request.user, data=data, partial=True)
+    serializer = UserProfileSerializer(request.user, data=data, partial=True, context={"request": request})
     if not serializer.is_valid():
         return validation_error(serializer.errors)
     try:
@@ -394,19 +394,6 @@ def search_users(request):
     serializer = UserSerializer(users, many=True, context={"request": request})
 
     return Response({"users": serializer.data})
-
-
-@api_view(["GET"])
-@permission_classes([AllowAny])
-def user_genre_stats(request, username):
-    """Get genre statistics for a user"""
-    user = get_object_or_404(User, username=username)
-
-    # This would typically aggregate genre data from user's reviews
-    # For now, return a simple response
-    return Response(
-        {"user": username, "genres": [], "message": "Genre stats not implemented yet"}
-    )
 
 
 @api_view(["GET", "PUT"])

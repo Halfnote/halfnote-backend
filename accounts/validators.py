@@ -66,8 +66,8 @@ def validate_password(value):
 
 def validate_bio(value):
     """Validate bio length"""
-    if value and len(value) > 500:
-        raise ValidationError(_("Bio must be at most 500 characters long."))
+    if value and len(value) > 60:
+        raise ValidationError(_("Bio must be at most 60 characters long."))
 
 
 def validate_avatar_url(value):
