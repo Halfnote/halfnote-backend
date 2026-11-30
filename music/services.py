@@ -11,12 +11,14 @@ DISCOGS_CALLS_PER_MINUTE = 55
 
 
 def spend_discogs_call():
-    key = f'discogs_calls_{int(time.time() // 60)}'
-    cache.add(key, 0, 60)
+    minute = int(time.time() // 60)
+    key = f'discogs_calls_{minute}'
+    cache.add(key, 0, 120)
     try:
-        return (cache.incr(key) or 0) <= DISCOGS_CALLS_PER_MINUTE
+        count = cache.incr(key) or 0
     except ValueError:
         return True
+    return count + (cache.get(f'discogs_calls_{minute - 1}') or 0) <= DISCOGS_CALLS_PER_MINUTE
 
 
 class ExternalMusicService:

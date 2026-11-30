@@ -18,10 +18,11 @@ from django.db.models import Count, Exists, Max, OuterRef, Q
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from rest_framework import status
-from rest_framework.decorators import api_view, permission_classes
+from rest_framework.decorators import api_view, permission_classes, throttle_classes
 from rest_framework.pagination import CursorPagination
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
+from rest_framework.throttling import UserRateThrottle
 
 from .models import fill_songs, latest_rated_average, RecentlyViewedAlbum, Song, Album, Review, Genre, Activity, ReviewLike, Comment, List, ListItem, ListLike, Artist, OnThisDay
 from .serializers import (
@@ -73,6 +74,11 @@ def search_discogs(query):
 
 SEARCH_TTL = 60 * 60 * 24 * 7
 SEARCH_FRESH_FOR = 60 * 60 * 24
+SEARCH_MAX_LENGTH = 100
+
+
+class SearchThrottle(UserRateThrottle):
+    scope = 'search'
 LOCAL_RESULTS_LIMIT = 10
 
 
@@ -102,11 +108,14 @@ def local_album_results(query):
 
 @api_view(['GET'])
 @permission_classes([AllowAny])
+@throttle_classes([SearchThrottle])
 def search(request):
     """Search Discogs for albums, plus matching albums from our database (which still answer when Discogs fails)."""
     query = ' '.join(request.GET.get('q', '').split()).lower()
     if not query:
         return Response({'error': 'Query parameter required'}, status=400)
+    if len(query) > SEARCH_MAX_LENGTH:
+        return Response({'error': f'Query must be at most {SEARCH_MAX_LENGTH} characters'}, status=400)
 
     try:
         cache_key = f'search_v2_{hashlib.md5(query.encode()).hexdigest()}'
