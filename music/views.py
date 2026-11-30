@@ -32,7 +32,7 @@ from .serializers import (
 )
 from accounts.serializers import UserSerializer
 from .onboarding import ONBOARDING_DISCOGS_IDS
-from .services import ExternalMusicService, spend_discogs_call
+from .services import ExternalMusicService, discogs_budget_left
 
 User = get_user_model()
 
@@ -43,9 +43,9 @@ logger = logging.getLogger(__name__)
 # SEARCH VIEWS
 # ============================================================================
 
-def search_discogs(query):
+def request_discogs_search(query):
     """Discogs master search hits, or None when Discogs failed (429, timeout, outage) or the minute budget is spent."""
-    if not spend_discogs_call():
+    if not discogs_budget_left():
         logger.warning("Discogs search skipped: minute budget spent")
         return None
     try:
@@ -89,7 +89,7 @@ def with_average_ratings(results):
     return [{**r, 'average_rating': latest_rated_average(reviews[str(r['id'])])[0]} for r in results]
 
 
-def local_album_results(query):
+def search_local_albums(query):
     """Albums already in our database, most reviewed first, in the Discogs search result shape."""
     albums = (Album.objects.filter(Q(title__icontains=query) | Q(artist__icontains=query))
               .annotate(review_count=Count('reviews')).order_by('-review_count', 'title')[:LOCAL_RESULTS_LIMIT])
@@ -106,6 +106,23 @@ def local_album_results(query):
     } for a in albums]
 
 
+def cached_discogs_albums(query):
+    key = f'search_v2_{hashlib.md5(query.encode()).hexdigest()}'
+    fetched_at, cached_albums = cache.get(key) or (None, None)
+
+    if fetched_at and time.time() - fetched_at < SEARCH_FRESH_FOR:
+        return cached_albums, 'hit'
+
+    albums = fetch_discogs_albums(query)
+    if albums is not None:
+        cache.set(key, (time.time(), albums), SEARCH_TTL)
+        return albums, 'miss'
+
+    if cached_albums is not None:
+        return cached_albums, 'stale'
+    return [], 'unavailable'
+
+
 @api_view(['GET'])
 @permission_classes([AllowAny])
 @throttle_classes([SearchThrottle])
@@ -118,31 +135,20 @@ def search(request):
         return Response({'error': f'Query must be at most {SEARCH_MAX_LENGTH} characters'}, status=400)
 
     try:
-        cache_key = f'search_v2_{hashlib.md5(query.encode()).hexdigest()}'
-        fetched_at, discogs_results = cache.get(cache_key) or (0, None)
-        outcome = 'hit'
-        if time.time() - fetched_at >= SEARCH_FRESH_FOR:
-            fresh = discogs_album_results(query)
-            if fresh is not None:
-                cache.set(cache_key, (time.time(), fresh), SEARCH_TTL)
-                discogs_results, outcome = fresh, 'miss'
-            else:
-                outcome = 'stale' if discogs_results is not None else 'unavailable'
+        discogs_albums, outcome = cached_discogs_albums(query)
         logger.info(f"Search cache {outcome}")
-        cached = outcome in ('hit', 'stale')
-        discogs_results = discogs_results or []
-        seen = {r['id'] for r in discogs_results}
-        results = discogs_results + [r for r in local_album_results(query) if r['id'] not in seen]
-        return Response({'results': with_average_ratings(results), 'cached': cached})
+        seen = {r['id'] for r in discogs_albums}
+        results = discogs_albums + [r for r in search_local_albums(query) if r['id'] not in seen]
+        return Response({'results': with_average_ratings(results), 'cached': outcome in ('hit', 'stale')})
 
     except Exception as e:
         logger.error(f"Search failed: {e}")
         return Response({'error': 'Search failed'}, status=500)
 
 
-def discogs_album_results(query):
+def fetch_discogs_albums(query):
     """Discogs hits parsed into search results, or None when Discogs failed."""
-    results = search_discogs(query)
+    results = request_discogs_search(query)
     if results is None:
         return None
     processed_results = []
