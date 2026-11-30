@@ -10,15 +10,19 @@ logger = logging.getLogger(__name__)
 DISCOGS_CALLS_PER_MINUTE = 55
 
 
-def spend_discogs_call():
-    minute = int(time.time() // 60)
-    key = f'discogs_calls_{minute}'
+def record_discogs_call():
+    key = f'discogs_calls_{int(time.time() // 60)}'
     cache.add(key, 0, 120)
     try:
-        count = cache.incr(key) or 0
+        return cache.incr(key) or 0
     except ValueError:
-        return True
-    return count + (cache.get(f'discogs_calls_{minute - 1}') or 0) <= DISCOGS_CALLS_PER_MINUTE
+        return 0
+
+
+def discogs_budget_left():
+    this_minute = record_discogs_call()
+    last_minute = cache.get(f'discogs_calls_{int(time.time() // 60) - 1}') or 0
+    return this_minute + last_minute <= DISCOGS_CALLS_PER_MINUTE
 
 
 class ExternalMusicService:
@@ -63,7 +67,7 @@ class ExternalMusicService:
 
         url = f"{self.base_url}/{endpoint}"
         logger.info(f"Making Discogs API request to: {url}")
-        spend_discogs_call()
+        record_discogs_call()
 
         try:
             response = requests.get(url, params=params, headers=headers, timeout=(2, 10))

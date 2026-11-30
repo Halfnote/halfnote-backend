@@ -12,7 +12,7 @@ from django.utils import timezone
 from rest_framework.test import APIClient
 
 from music.models import Activity, Album, Comment, Genre, OnThisDay, Review, ReviewLike, Song, fill_songs
-from music.services import DISCOGS_CALLS_PER_MINUTE, ExternalMusicService, spend_discogs_call
+from music.services import DISCOGS_CALLS_PER_MINUTE, ExternalMusicService, discogs_budget_left
 
 User = get_user_model()
 
@@ -241,13 +241,13 @@ class SearchCacheTests(TestCase):
         return APIClient().get('/api/music/search/', {'q': q})
 
     def test_empty_discogs_results_are_cached(self):
-        with patch('music.views.search_discogs', return_value=[]) as discogs:
+        with patch('music.views.request_discogs_search', return_value=[]) as discogs:
             self.search('zzzz')
             self.assertTrue(self.search('zzzz').json()['cached'])
         discogs.assert_called_once()
 
     def test_queries_differing_in_case_and_whitespace_share_a_cache_entry(self):
-        with patch('music.views.search_discogs', return_value=[]) as discogs:
+        with patch('music.views.request_discogs_search', return_value=[]) as discogs:
             for q in ['Radiohead  OK', 'radiohead ok', '  RADIOHEAD ok ']:
                 self.search(q)
         discogs.assert_called_once_with('radiohead ok')
@@ -260,7 +260,7 @@ class SearchFreshnessTests(TestCase):
         self.enterContext(patch('music.views.time', SimpleNamespace(time=lambda: self.now)))
 
     def search(self, hits):
-        with patch('music.views.search_discogs', return_value=hits) as discogs:
+        with patch('music.views.request_discogs_search', return_value=hits) as discogs:
             titles = [r['title'] for r in APIClient().get('/api/music/search/', {'q': 'artist'}).json()['results']]
         return titles, discogs.call_count
 
@@ -283,7 +283,7 @@ class SearchFreshnessTests(TestCase):
 class SearchAbuseTests(TestCase):
     def setUp(self):
         cache.clear()
-        self.enterContext(patch('music.views.search_discogs', return_value=[]))
+        self.enterContext(patch('music.views.request_discogs_search', return_value=[]))
 
     def test_one_client_is_throttled_after_30_searches_a_minute(self):
         client = APIClient()
@@ -312,11 +312,11 @@ class DiscogsBudgetTests(TestCase):
     def test_calls_from_the_previous_minute_still_count_early_in_the_next(self):
         with patch('music.services.time', SimpleNamespace(time=lambda: 60 * 1000 + 59)):
             for _ in range(DISCOGS_CALLS_PER_MINUTE):
-                spend_discogs_call()
+                discogs_budget_left()
         with patch('music.services.time', SimpleNamespace(time=lambda: 60 * 1001 + 5)):
-            self.assertFalse(spend_discogs_call())
+            self.assertFalse(discogs_budget_left())
         with patch('music.services.time', SimpleNamespace(time=lambda: 60 * 1002 + 5)):
-            self.assertTrue(spend_discogs_call())
+            self.assertTrue(discogs_budget_left())
 
 
 class SearchLocalAlbumsTests(TestCase):
@@ -329,20 +329,20 @@ class SearchLocalAlbumsTests(TestCase):
         return [(r['id'], r['title']) for r in APIClient().get('/api/music/search/', {'q': 'local band'}).json()['results']]
 
     def test_local_albums_follow_discogs_results_without_duplicates(self):
-        with patch('music.views.search_discogs', return_value=[{'id': 222, 'title': 'Local Band - Both'}]):
+        with patch('music.views.request_discogs_search', return_value=[{'id': 222, 'title': 'Local Band - Both'}]):
             self.assertEqual(self.search(), [(222, 'Both'), (111, 'Ours Only')])
 
     def test_discogs_failure_still_returns_local_albums_and_is_not_cached(self):
-        with patch('music.views.search_discogs', return_value=None):
+        with patch('music.views.request_discogs_search', return_value=None):
             self.assertEqual(self.search(), [(222, 'Both'), (111, 'Ours Only')])
-        with patch('music.views.search_discogs', return_value=[{'id': 333, 'title': 'Local Band - New'}]):
+        with patch('music.views.request_discogs_search', return_value=[{'id': 333, 'title': 'Local Band - New'}]):
             self.assertEqual(self.search()[0], (333, 'New'))
 
 
 class SearchAverageRatingTests(TestCase):
     def setUp(self):
         cache.clear()
-        self.enterContext(patch('music.views.search_discogs', return_value=[
+        self.enterContext(patch('music.views.request_discogs_search', return_value=[
             {'id': 123, 'title': 'Artist - Rated'}, {'id': 456, 'title': 'Artist - Unknown'}]))
         self.album = Album.objects.create(title='Rated', artist='Artist', discogs_id='123')
         self.a = User.objects.create_user(username='a', password='pw')
