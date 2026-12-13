@@ -392,7 +392,7 @@ class FeedbackTests(TestCase):
         response = self.client.post('/api/accounts/feedback/', {'type': 'bug', 'text': 'Search crashes'}, format='json')
         self.assertEqual(response.status_code, 201)
         feedback = Feedback.objects.get()
-        self.assertEqual((feedback.type, feedback.text, feedback.user), ('bug', 'Search crashes', self.user))
+        self.assertEqual((feedback.type, feedback.text), ('bug', 'Search crashes'))
 
     def test_blank_text_and_unknown_type_are_rejected(self):
         self.client.force_authenticate(self.user)

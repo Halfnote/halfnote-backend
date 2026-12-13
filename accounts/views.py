@@ -231,7 +231,7 @@ def feedback(request):
     serializer = FeedbackSerializer(data=request.data)
     if not serializer.is_valid():
         return validation_error(serializer.errors)
-    serializer.save(user=request.user)
+    serializer.save()
     return Response(serializer.data, status=201)
 
 

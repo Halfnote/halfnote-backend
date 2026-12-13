@@ -139,5 +139,5 @@ class UserAdmin(BaseUserAdmin):
 
 @admin.register(Feedback)
 class FeedbackAdmin(admin.ModelAdmin):
-    list_display = ('type', 'text', 'user', 'created_at')
+    list_display = ('type', 'text', 'created_at')
     list_filter = ('type',)
