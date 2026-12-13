@@ -30,7 +30,6 @@ from .serializers import (
     ActivitySerializer, CommentSerializer, GenreSerializer,
     ListSerializer, ListSummarySerializer, ListItemSerializer
 )
-from accounts.serializers import UserSerializer
 from .onboarding import ONBOARDING_DISCOGS_IDS
 from .services import ExternalMusicService, discogs_budget_left
 

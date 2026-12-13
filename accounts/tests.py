@@ -367,19 +367,114 @@ class ProfileTests(TestCase):
         self.assertEqual(sum(theirs['rating_counts']), 3)
 
 
+def person(username, name='', onboarded=True):
+    return User.objects.create_user(
+        username=username, password='x', name=name, onboarded_at=timezone.now() if onboarded else None
+    )
+
+
+def client_for(user):
+    client = APIClient()
+    client.force_authenticate(user)
+    return client
+
+
+PERSON_FIELDS = {'id', 'username', 'display_name', 'avatar', 'avatar_preset', 'is_following'}
+
+
 class FollowListTests(TestCase):
     def test_follow_lists_page_in_username_order(self):
-        star = User.objects.create_user(username='star', password='x')
+        star = person('star')
         names = ['dee', 'abe', 'eve', 'cal', 'bob']
         for name in names:
-            fan = APIClient()
-            fan.force_authenticate(User.objects.create_user(username=name, password='x'))
-            self.assertEqual(fan.post('/api/accounts/users/star/follow/').status_code, 200)
+            self.assertEqual(client_for(person(name)).post('/api/accounts/users/star/follow/').status_code, 200)
             star.following.add(User.objects.get(username=name))
 
         for kind in ('followers', 'following'):
             pages = [APIClient().get(f'/api/accounts/users/star/{kind}/?offset={o}&limit=2').data for o in (0, 2, 4)]
             self.assertEqual([p['username'] for page in pages for p in page], sorted(names), kind)
+
+    def test_rows_are_slim_and_say_whether_you_follow_them(self):
+        star, me, abe, bob = person('star'), person('me'), person('abe'), person('bob')
+        abe.following.add(star)
+        bob.following.add(star)
+        me.following.add(abe)
+
+        rows = client_for(me).get('/api/accounts/users/star/followers/').data
+        self.assertEqual({r['username']: r['is_following'] for r in rows}, {'abe': True, 'bob': False})
+        self.assertEqual(set(rows[0]), PERSON_FIELDS)
+
+    def test_users_who_have_not_onboarded_are_hidden(self):
+        star, half = person('star'), person('half', onboarded=False)
+        half.following.add(star)
+        star.following.add(half)
+
+        for kind in ('followers', 'following'):
+            self.assertEqual(APIClient().get(f'/api/accounts/users/star/{kind}/').data, [], kind)
+            self.assertEqual(APIClient().get(f'/api/accounts/users/half/{kind}/').status_code, 404, kind)
+        profile = APIClient().get('/api/accounts/users/star/').data
+        self.assertEqual((profile['follower_count'], profile['following_count']), (0, 0))
+
+
+class FollowTests(TestCase):
+    def setUp(self):
+        self.me, self.star = person('me'), person('star')
+        self.client = client_for(self.me)
+
+    def test_follow_and_unfollow_return_state_and_both_counts(self):
+        for _ in range(2):
+            response = self.client.post('/api/accounts/users/star/follow/')
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.data, {'following': True, 'follower_count': 1, 'following_count': 1})
+        for _ in range(2):
+            response = self.client.delete('/api/accounts/users/star/follow/')
+            self.assertEqual(response.data, {'following': False, 'follower_count': 0, 'following_count': 0})
+
+    def test_cannot_follow_yourself(self):
+        self.assertEqual(self.client.post('/api/accounts/users/me/follow/').status_code, 400)
+
+    def test_cannot_follow_someone_who_has_not_onboarded(self):
+        person('half', onboarded=False)
+        self.assertEqual(self.client.post('/api/accounts/users/half/follow/').status_code, 404)
+
+    def test_unfollow_route_is_gone(self):
+        self.assertEqual(self.client.post('/api/accounts/users/star/unfollow/').status_code, 404)
+
+
+class PeopleSearchTests(TestCase):
+    def search(self, q, client=None):
+        return [u['username'] for u in (client or APIClient()).get('/api/accounts/users/search/', {'q': q}).data['users']]
+
+    def test_ranks_exact_then_followed_then_username_prefix_then_name_word_prefix(self):
+        me = person('me')
+        person('pel')
+        person('pelican')
+        person('pelargo')
+        person('zed', name='Peter Pelberg')
+        followed = person('zpel_fan', name='Pelle')
+        me.following.add(followed)
+
+        self.assertEqual(self.search('Pel', client_for(me)), ['pel', 'zpel_fan', 'pelargo', 'pelican', 'zed'])
+
+    def test_matches_word_starts_not_substrings(self):
+        person('opel_owner', name='Opel Driver')
+        person('ann', name='Ann Pelberg')
+        self.assertEqual(self.search('pel'), ['ann'])
+
+    def test_excludes_you_and_users_who_have_not_onboarded(self):
+        me = person('pela')
+        person('pelb', onboarded=False)
+        person('pelc')
+        self.assertEqual(self.search('pel', client_for(me)), ['pelc'])
+
+    def test_short_queries_return_nothing(self):
+        person('p')
+        self.assertEqual(self.search(' p '), [])
+
+    def test_rows_are_slim_so_hidden_location_does_not_leak(self):
+        User.objects.filter(pk=person('juno').pk).update(location='Greenpoint, NY', show_location=False)
+        users = APIClient().get('/api/accounts/users/search/', {'q': 'juno'}).data['users']
+        self.assertEqual(set(users[0]), PERSON_FIELDS)
 
 
 class FeedbackTests(TestCase):
