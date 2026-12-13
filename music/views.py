@@ -31,7 +31,7 @@ from .serializers import (
     ListSerializer, ListSummarySerializer, ListItemSerializer
 )
 from .onboarding import ONBOARDING_DISCOGS_IDS
-from .services import ExternalMusicService, discogs_budget_left
+from .services import ExternalMusicService, discogs_budget_left, discogs_headers
 
 User = get_user_model()
 
@@ -54,10 +54,8 @@ def request_discogs_search(query):
                 "q": query,
                 "type": "master",
                 "per_page": 25,
-                "key": settings.DISCOGS_CONSUMER_KEY,
-                "secret": settings.DISCOGS_CONSUMER_SECRET
             },
-            headers={'User-Agent': 'HalfnoteApp/1.0'},
+            headers=discogs_headers(),
             timeout=(2, 10)
         )
     except requests.RequestException as e:

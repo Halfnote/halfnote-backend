@@ -25,12 +25,17 @@ def discogs_budget_left():
     return this_minute + last_minute <= DISCOGS_CALLS_PER_MINUTE
 
 
+def discogs_headers():
+    # Credentials go in a header, never the URL: request errors and logs print the full URL.
+    return {
+        'User-Agent': 'HalfnoteApp/1.0',
+        'Authorization': f'Discogs key={settings.DISCOGS_CONSUMER_KEY}, secret={settings.DISCOGS_CONSUMER_SECRET}',
+    }
+
+
 class ExternalMusicService:
     def __init__(self):
         self.base_url = settings.DISCOGS_API_URL
-        self.consumer_key = settings.DISCOGS_CONSUMER_KEY
-        self.consumer_secret = settings.DISCOGS_CONSUMER_SECRET
-        self.token = settings.DISCOGS_TOKEN
         self.user_agent = "HalfnoteApp/1.0 +http://halfnote.com"
         self.last_request_time = 0
         self.min_request_interval = 1.0  # Minimum seconds between requests
@@ -53,24 +58,12 @@ class ExternalMusicService:
         """
         Make a request to the Discogs API
         """
-        headers = {
-            'User-Agent': 'HalfnoteApp/1.0'
-        }
-
-        # Add authentication via query parameters (simpler approach)
-        if params is None:
-            params = {}
-        params.update({
-            'key': self.consumer_key,
-            'secret': self.consumer_secret
-        })
-
         url = f"{self.base_url}/{endpoint}"
         logger.info(f"Making Discogs API request to: {url}")
         record_discogs_call()
 
         try:
-            response = requests.get(url, params=params, headers=headers, timeout=(2, 10))
+            response = requests.get(url, params=params, headers=discogs_headers(), timeout=(2, 10))
             response.raise_for_status()
             return response.json()
         except requests.exceptions.RequestException as e:
