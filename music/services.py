@@ -10,9 +10,20 @@ logger = logging.getLogger(__name__)
 DISCOGS_CALLS_PER_MINUTE = 55
 
 
+# Discogs allows 60 calls in any rolling 60 seconds. Counting in 10-second buckets and summing
+# the last 7 (60-70 seconds) tracks that window; clock-minute buckets forced a minute of idle
+# after every burst and halved throughput.
+BUCKET_SECONDS = 10
+WINDOW_BUCKETS = 7
+
+
+def _bucket():
+    return int(time.time() // BUCKET_SECONDS)
+
+
 def record_discogs_call():
-    key = f'discogs_calls_{int(time.time() // 60)}'
-    cache.add(key, 0, 120)
+    key = f'discogs_calls_{_bucket()}'
+    cache.add(key, 0, BUCKET_SECONDS * (WINDOW_BUCKETS + 1))
     try:
         return cache.incr(key) or 0
     except ValueError:
@@ -20,9 +31,9 @@ def record_discogs_call():
 
 
 def discogs_calls_recent():
-    """Calls in this clock minute and the last: Discogs counts any 60 seconds, so one minute alone undercounts."""
-    minute = int(time.time() // 60)
-    return (cache.get(f'discogs_calls_{minute}') or 0) + (cache.get(f'discogs_calls_{minute - 1}') or 0)
+    now = _bucket()
+    counts = cache.get_many([f'discogs_calls_{now - i}' for i in range(WINDOW_BUCKETS)])
+    return sum(counts.values())
 
 
 def discogs_budget_left():
