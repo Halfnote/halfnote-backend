@@ -13,7 +13,8 @@ from music.views import import_album_from_discogs
 PAGES_PER_FILTER = 10  # 10 pages of 50: the 500 most-owned albums
 MAX_CALLS_PER_IMPORT = 4  # master, main release, artist search, artist details
 # Each round adds this many albums in the full genre mix, so a crash leaves the pool balanced but for one round.
-ROUND_SIZE = 100
+# 80 splits into whole numbers for 8 equal genres; 100 would round the spare half-albums to the same genres every round.
+ROUND_SIZE = 80
 
 
 class Command(BaseCommand):
@@ -27,13 +28,22 @@ class Command(BaseCommand):
         self.pages = {}
         pool = Album.objects.filter(in_crate_pool=True)
         genre_weights = {slot: share for slot, (share, _) in GENRE_SHARES.items()}
+        planned, added_by_slot = Counter(), Counter()
         self.stdout.write(f'Pool has {pool.count()}, target {target}')
-        while (gap := target - pool.count()) > 0:
-            added = sum(self.fill_genre(GENRE_SHARES[slot][1], quota)
-                        for slot, quota in split(min(ROUND_SIZE, gap), genre_weights).items())
-            self.stdout.write(f'  +{added}, pool {pool.count()}')
-            if added == 0:
-                raise CommandError('Discogs has no more albums for these shares; lower --target')
+        try:
+            while (gap := target - pool.count()) > 0:
+                added = 0
+                for slot, quota in split(min(ROUND_SIZE, gap), genre_weights).items():
+                    got = self.fill_genre(GENRE_SHARES[slot][1], quota)
+                    planned[slot] += quota
+                    added_by_slot[slot] += got
+                    added += got
+                self.stdout.write(f'  +{added}, pool {pool.count()}')
+                if added == 0:
+                    raise CommandError('Discogs has no more albums for these shares; lower --target')
+        finally:
+            self.stdout.write('Added this run: ' + ' · '.join(
+                f'{slot} {added_by_slot[slot]}/{planned[slot]}' for slot in GENRE_SHARES))
         self.stdout.write(self.style.SUCCESS(f'Pool: {pool.count()} albums'))
 
     def fill_genre(self, filters, quota):

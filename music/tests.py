@@ -1099,11 +1099,13 @@ class FillCratePoolTests(TestCase):
         call_command('fill_crate_pool', target=target, stdout=StringIO())
 
     def test_fills_to_target_by_genre_share_despite_empty_decades(self, search, _):
-        self.fill(100)
+        out = StringIO()
+        call_command('fill_crate_pool', target=80, stdout=out)
         pool = Album.objects.filter(in_crate_pool=True)
         by_slot = {slot: sum(a.discogs_genres == [slot] for a in pool) for slot in
                    ['Rock', 'alt', 'Hip Hop', 'Electronic', 'Pop', 'Funk / Soul', 'Jazz', 'Folk, World, & Country']}
-        self.assertEqual(list(by_slot.values()), [20, 20, 15, 15, 10, 10, 5, 5])
+        self.assertEqual(list(by_slot.values()), [10] * 8)
+        self.assertIn('hiphop 10/10', out.getvalue())
         self.assertFalse(pool.filter(discogs_genres=['Hip Hop'], year__lt=1980).exists())
 
     def test_rerun_at_target_makes_no_discogs_calls(self, search, imports):
@@ -1130,7 +1132,7 @@ class FillCratePoolTests(TestCase):
                 raise RuntimeError('crash')
             return fake_import(discogs_id)
 
-        with patch('music.management.commands.fill_crate_pool.ROUND_SIZE', 20):
+        with patch('music.management.commands.fill_crate_pool.ROUND_SIZE', 16):
             imports.side_effect = crash_at_130
             with self.assertRaises(RuntimeError):
                 self.fill(200)
@@ -1139,4 +1141,4 @@ class FillCratePoolTests(TestCase):
         pool = Album.objects.filter(in_crate_pool=True)
         rock = sum(a.discogs_genres == ['Rock'] for a in pool)
         self.assertEqual(pool.count(), 200)
-        self.assertLessEqual(abs(rock - 40), 4)
+        self.assertLessEqual(abs(rock - 25), 4)

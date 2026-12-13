@@ -9,14 +9,14 @@ ALT_STYLES = ['Indie Rock', 'Alternative Rock', 'Post-Punk', 'Shoegaze', 'Dream 
 
 # Each slot's share of the pool, and the Discogs search filters that fill it.
 GENRE_SHARES = {
-    'rock': (0.20, [{'genre': 'Rock'}]),
-    'alt': (0.20, [{'style': style} for style in ALT_STYLES]),
-    'hiphop': (0.15, [{'genre': 'Hip Hop'}]),
-    'electronic': (0.15, [{'genre': 'Electronic'}]),
-    'pop': (0.10, [{'genre': 'Pop'}]),
-    'funksoul': (0.10, [{'genre': 'Funk / Soul'}]),
-    'jazz': (0.05, [{'genre': 'Jazz'}]),
-    'folk': (0.05, [{'genre': 'Folk, World, & Country'}]),
+    'rock': (0.125, [{'genre': 'Rock'}]),
+    'alt': (0.125, [{'style': style} for style in ALT_STYLES]),
+    'hiphop': (0.125, [{'genre': 'Hip Hop'}]),
+    'electronic': (0.125, [{'genre': 'Electronic'}]),
+    'pop': (0.125, [{'genre': 'Pop'}]),
+    'funksoul': (0.125, [{'genre': 'Funk / Soul'}]),
+    'jazz': (0.125, [{'genre': 'Jazz'}]),
+    'folk': (0.125, [{'genre': 'Folk, World, & Country'}]),
 }
 
 DECADE_SHARES = {1960: 0.10, 1970: 0.10, 1980: 0.10, 1990: 0.10, 2000: 0.15, 2010: 0.22, 2020: 0.23}
