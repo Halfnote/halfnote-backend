@@ -1020,3 +1020,123 @@ class DiscogsCredentialsTests(TestCase):
         get.return_value.json.return_value = {'results': []}
         request_discogs_search('lorde')
         self.assert_secret_in_header_only(get)
+
+
+class CrateTests(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user(username='u', password='pw')
+        self.client = client_for(self.user)
+        for i in range(60):
+            Album.objects.create(discogs_id=str(1000 + i), title=f'A{i}', artist='X', year=1990,
+                                 cover_url='https://example.com/c.jpg', in_crate_pool=True)
+        Album.objects.create(discogs_id='1', title='No cover', artist='X', cover_url='', in_crate_pool=True)
+        Album.objects.create(discogs_id='2', title='Not pooled', artist='X', cover_url='https://example.com/c.jpg')
+
+    def ids(self, date='2026-12-13'):
+        return [a['discogs_id'] for a in self.client.get(f'/api/music/crate/?date={date}').data['albums']]
+
+    def test_fifty_pool_albums_with_covers(self):
+        ids = self.ids()
+        self.assertEqual(len(ids), 50)
+        self.assertFalse({'1', '2'} & set(ids))
+
+    def test_same_all_day_new_next_day(self):
+        self.assertEqual(self.ids(), self.ids())
+        self.assertNotEqual(self.ids(), self.ids('2026-12-14'))
+
+    def test_reviewing_a_card_removes_only_that_card(self):
+        before = self.ids()
+        Review.objects.create(user=self.user, album=Album.objects.get(discogs_id=before[11]), rating=7)
+        after = self.ids()
+        self.assertNotIn(before[11], after)
+        self.assertEqual(after[:49], before[:11] + before[12:])
+        self.assertEqual(len(after), 50)
+
+    def test_fewer_than_fifty_left(self):
+        for album in Album.objects.filter(in_crate_pool=True).exclude(cover_url='')[:15]:
+            Review.objects.create(user=self.user, album=album, rating=5)
+        self.assertEqual(len(self.ids()), 45)
+
+    def test_card_shape_and_average_rating(self):
+        first = self.ids()[0]
+        other = User.objects.create_user(username='o', password='pw')
+        Review.objects.create(user=other, album=Album.objects.get(discogs_id=first), rating=8)
+        card = self.client.get('/api/music/crate/?date=2026-12-13').data['albums'][0]
+        self.assertEqual(card, {'discogs_id': first, 'title': card['title'], 'artist': 'X', 'year': 1990,
+                                'cover_url': 'https://example.com/c.jpg', 'average_rating': 8})
+
+    def test_login_required(self):
+        self.assertEqual(APIClient().get('/api/music/crate/').status_code, 401)
+
+
+SLOT_OF_ID = {}
+
+ALT_STYLE_NAMES = {'Indie Rock', 'Alternative Rock', 'Post-Punk', 'Shoegaze', 'Dream Pop', 'Lo-Fi', 'Emo', 'Experimental'}
+
+
+def fake_discogs_search(endpoint, params):
+    tag = params.get('genre') or params.get('style')
+    if tag == 'Hip Hop' and params['year'] in ('1960-1969', '1970-1979'):
+        return {'pagination': {'pages': 0}, 'results': []}
+    slot = 'alt' if tag in ALT_STYLE_NAMES else tag
+    base = abs(hash((slot, params['year'], params['page']))) % 10**8 * 100
+    SLOT_OF_ID.update({str(base + n): (slot, params['year']) for n in range(50)})
+    return {'pagination': {'pages': 10}, 'results': [
+        {'id': base + n, 'cover_image': 'https://example.com/c.jpg', 'genre': [slot], 'year': params['year'][:4]}
+        for n in range(50)]}
+
+
+def fake_import(discogs_id):
+    slot, years = SLOT_OF_ID[discogs_id]
+    return Album.objects.create(discogs_id=discogs_id, title=discogs_id, artist='X', year=int(years[:4]),
+                                discogs_genres=[slot], cover_url='https://example.com/c.jpg')
+
+
+@patch('music.management.commands.fill_crate_pool.import_album_from_discogs', side_effect=fake_import)
+@patch.object(ExternalMusicService, '_make_request', side_effect=fake_discogs_search)
+class FillCratePoolTests(TestCase):
+    def fill(self, target):
+        call_command('fill_crate_pool', target=target, stdout=StringIO())
+
+    def test_fills_to_target_by_genre_share_despite_empty_decades(self, search, _):
+        self.fill(100)
+        pool = Album.objects.filter(in_crate_pool=True)
+        by_slot = {slot: sum(a.discogs_genres == [slot] for a in pool) for slot in
+                   ['Rock', 'alt', 'Hip Hop', 'Electronic', 'Pop', 'Funk / Soul', 'Jazz', 'Folk, World, & Country']}
+        self.assertEqual(list(by_slot.values()), [20, 20, 15, 15, 10, 10, 5, 5])
+        self.assertFalse(pool.filter(discogs_genres=['Hip Hop'], year__lt=1980).exists())
+
+    def test_rerun_at_target_makes_no_discogs_calls(self, search, imports):
+        self.fill(100)
+        calls = (search.call_count, imports.call_count)
+        self.fill(100)
+        self.assertEqual((search.call_count, imports.call_count), calls)
+        self.assertEqual(Album.objects.filter(in_crate_pool=True).count(), 100)
+
+    def test_existing_album_joins_pool_without_import(self, search, imports):
+        search.side_effect = lambda endpoint, params: {
+            'pagination': {'pages': 1}, 'results': [{'id': 555, 'cover_image': 'https://example.com/c.jpg'}]}
+        Album.objects.create(discogs_id='555', title='Known', artist='X', cover_url='https://example.com/c.jpg')
+        self.fill(1)
+        self.assertTrue(Album.objects.get(discogs_id='555').in_crate_pool)
+        self.assertEqual(imports.call_count, 0)
+
+    def test_resume_after_crash_keeps_genre_shares(self, search, imports):
+        calls = {'n': 0}
+
+        def crash_at_130(discogs_id):
+            calls['n'] += 1
+            if calls['n'] > 130:
+                raise RuntimeError('crash')
+            return fake_import(discogs_id)
+
+        with patch('music.management.commands.fill_crate_pool.ROUND_SIZE', 20):
+            imports.side_effect = crash_at_130
+            with self.assertRaises(RuntimeError):
+                self.fill(200)
+            imports.side_effect = fake_import
+            self.fill(200)
+        pool = Album.objects.filter(in_crate_pool=True)
+        rock = sum(a.discogs_genres == ['Rock'] for a in pool)
+        self.assertEqual(pool.count(), 200)
+        self.assertLessEqual(abs(rock - 40), 4)

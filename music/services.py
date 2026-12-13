@@ -19,10 +19,15 @@ def record_discogs_call():
         return 0
 
 
+def discogs_calls_recent():
+    """Calls in this clock minute and the last: Discogs counts any 60 seconds, so one minute alone undercounts."""
+    minute = int(time.time() // 60)
+    return (cache.get(f'discogs_calls_{minute}') or 0) + (cache.get(f'discogs_calls_{minute - 1}') or 0)
+
+
 def discogs_budget_left():
-    this_minute = record_discogs_call()
-    last_minute = cache.get(f'discogs_calls_{int(time.time() // 60) - 1}') or 0
-    return this_minute + last_minute <= DISCOGS_CALLS_PER_MINUTE
+    record_discogs_call()
+    return discogs_calls_recent() <= DISCOGS_CALLS_PER_MINUTE
 
 
 def discogs_headers():

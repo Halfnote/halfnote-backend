@@ -30,6 +30,7 @@ from .serializers import (
     ActivitySerializer, CommentSerializer, GenreSerializer,
     ListSerializer, ListSummarySerializer, ListItemSerializer
 )
+from .crate import crate_albums
 from .onboarding import ONBOARDING_DISCOGS_IDS
 from .services import ExternalMusicService, discogs_budget_left, discogs_headers
 
@@ -525,13 +526,31 @@ def feed(request):
     return paginator.get_paginated_response(cards)
 
 
+def request_day(request):
+    """The device's local date from `?date=YYYY-MM-DD`, the server's date when absent, None when malformed."""
+    raw = request.query_params.get('date')
+    try:
+        return datetime.strptime(raw, '%Y-%m-%d').date() if raw else timezone.now().date()
+    except ValueError:
+        return None
+
+
+@api_view(['GET'])
+@permission_classes([IsAuthenticated])
+def crate(request):
+    day = request_day(request)
+    if day is None:
+        return Response({'error': 'date must be YYYY-MM-DD'}, status=400)
+    albums = list(crate_albums(request.user, day).values('discogs_id', 'title', 'artist', 'year', 'cover_url'))
+    rated = with_average_ratings([{'id': album['discogs_id']} for album in albums])
+    return Response({'albums': [{**album, 'average_rating': r['average_rating']} for album, r in zip(albums, rated)]})
+
+
 @api_view(['GET'])
 @permission_classes([IsAuthenticated])
 def discover(request):
-    raw = request.query_params.get('date')
-    try:
-        day = datetime.strptime(raw, '%Y-%m-%d').date() if raw else timezone.now().date()
-    except ValueError:
+    day = request_day(request)
+    if day is None:
         return Response({'error': 'date must be YYYY-MM-DD'}, status=400)
     entry = (OnThisDay.objects.filter(month=day.month, day=day.day).order_by('?')
              .values('month', 'day', 'year', 'headline', 'body', 'discogs_id').first())
