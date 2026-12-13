@@ -13,6 +13,7 @@ from rest_framework.test import APIClient
 
 from music.models import Activity, Album, Comment, Genre, OnThisDay, Review, ReviewLike, Song, fill_songs
 from music.services import DISCOGS_CALLS_PER_MINUTE, ExternalMusicService, discogs_budget_left
+from music.views import request_discogs_search
 
 User = get_user_model()
 
@@ -996,3 +997,26 @@ class FavoriteSongTests(TestCase):
         self.assertEqual(card['review']['favorite_song'], self.sky_json)
         page = APIClient().get('/api/music/albums/123/').data
         self.assertEqual(page['reviews'][0]['favorite_song'], self.sky_json)
+
+
+@patch('music.services.requests.get')
+class DiscogsCredentialsTests(TestCase):
+    """Request errors and logs print the full URL, so the secret must never be in it."""
+
+    def assert_secret_in_header_only(self, get):
+        kwargs = get.call_args.kwargs
+        self.assertNotIn('secret', kwargs.get('params') or {})
+        self.assertNotIn('key', kwargs.get('params') or {})
+        self.assertIn('secret=', kwargs['headers']['Authorization'])
+
+    def test_service_requests(self, get):
+        get.return_value.json.return_value = {}
+        ExternalMusicService()._make_request('masters/1')
+        self.assert_secret_in_header_only(get)
+
+    def test_search_requests(self, get):
+        cache.clear()
+        get.return_value.ok = True
+        get.return_value.json.return_value = {'results': []}
+        request_discogs_search('lorde')
+        self.assert_secret_in_header_only(get)
