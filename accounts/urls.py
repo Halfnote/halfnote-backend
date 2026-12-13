@@ -16,6 +16,7 @@ urlpatterns = [
     path('username-available/', views.username_available, name='username-available'),
     path('token/refresh/', views.RefreshView.as_view(), name='token-refresh'),
     path('profile/', views.profile, name='profile'),
+    path('feedback/', views.feedback, name='feedback'),
 
     # Favorite albums
     path('favorite-albums/', views.favorite_albums, name='favorite-albums'),
