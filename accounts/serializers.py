@@ -1,6 +1,7 @@
 from rest_framework import serializers
 from django.contrib.auth import get_user_model
 from music.models import Review
+from .models import Feedback
 from django.db.models import Count
 from django.utils import timezone
 
@@ -217,3 +218,9 @@ class UserSerializer(serializers.ModelSerializer):
     def get_review_count(self, obj):
         from music.models import Review
         return Review.objects.filter(user=obj).count()
+
+class FeedbackSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Feedback
+        fields = ['id', 'type', 'text']
+        extra_kwargs = {'text': {'max_length': 5000}}

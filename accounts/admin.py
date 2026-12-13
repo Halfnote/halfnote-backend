@@ -2,7 +2,7 @@ from django.contrib import admin
 from django.contrib.auth.admin import UserAdmin as BaseUserAdmin
 from django.utils.html import format_html
 from django.utils.safestring import mark_safe
-from .models import User
+from .models import Feedback, User
 
 @admin.register(User)
 class UserAdmin(BaseUserAdmin):
@@ -135,3 +135,9 @@ class UserAdmin(BaseUserAdmin):
         updated = queryset.update(is_active=False)
         self.message_user(request, f'{updated} users were successfully deactivated.')
     deactivate_users.short_description = "Deactivate selected users" 
+
+
+@admin.register(Feedback)
+class FeedbackAdmin(admin.ModelAdmin):
+    list_display = ('type', 'text', 'user', 'created_at')
+    list_filter = ('type',)

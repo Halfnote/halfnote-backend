@@ -15,7 +15,7 @@ from rest_framework.test import APIClient
 from rest_framework_simplejwt.tokens import RefreshToken
 
 from accounts import social
-from accounts.models import Identity
+from accounts.models import Feedback, Identity
 from music.models import Album, Comment, Review
 from music.onboarding import ONBOARDING_DISCOGS_IDS
 
@@ -380,3 +380,26 @@ class FollowListTests(TestCase):
         for kind in ('followers', 'following'):
             pages = [APIClient().get(f'/api/accounts/users/star/{kind}/?offset={o}&limit=2').data for o in (0, 2, 4)]
             self.assertEqual([p['username'] for page in pages for p in page], sorted(names), kind)
+
+
+class FeedbackTests(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user(username='tester', password='testpass123')
+        self.client = APIClient()
+
+    def test_signed_in_user_can_send_feedback(self):
+        self.client.force_authenticate(self.user)
+        response = self.client.post('/api/accounts/feedback/', {'type': 'bug', 'text': 'Search crashes'}, format='json')
+        self.assertEqual(response.status_code, 201)
+        feedback = Feedback.objects.get()
+        self.assertEqual((feedback.type, feedback.text, feedback.user), ('bug', 'Search crashes', self.user))
+
+    def test_blank_text_and_unknown_type_are_rejected(self):
+        self.client.force_authenticate(self.user)
+        self.assertEqual(self.client.post('/api/accounts/feedback/', {'type': 'bug', 'text': '   '}, format='json').status_code, 400)
+        self.assertEqual(self.client.post('/api/accounts/feedback/', {'type': 'rant', 'text': 'hi'}, format='json').status_code, 400)
+        self.assertFalse(Feedback.objects.exists())
+
+    def test_signed_out_is_rejected(self):
+        response = self.client.post('/api/accounts/feedback/', {'type': 'general', 'text': 'hi'}, format='json')
+        self.assertEqual(response.status_code, 401)

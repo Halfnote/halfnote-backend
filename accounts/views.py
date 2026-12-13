@@ -22,7 +22,7 @@ from rest_framework_simplejwt.views import TokenRefreshView
 from . import social
 from .models import Identity
 from .validators import validate_password, validate_username
-from .serializers import UserProfileSerializer, UserFollowSerializer, UserSerializer
+from .serializers import FeedbackSerializer, UserProfileSerializer, UserFollowSerializer, UserSerializer
 from music.models import Review
 from music.serializers import AlbumSerializer, ReviewSerializer
 from music.views import import_album_from_discogs, validation_error
@@ -223,6 +223,16 @@ def delete_me(request):
         )
     request.user.delete()
     return Response(status=204)
+
+
+@api_view(["POST"])
+@permission_classes([IsAuthenticated])
+def feedback(request):
+    serializer = FeedbackSerializer(data=request.data)
+    if not serializer.is_valid():
+        return validation_error(serializer.errors)
+    serializer.save(user=request.user)
+    return Response(serializer.data, status=201)
 
 
 @api_view(["GET"])

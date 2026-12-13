@@ -91,3 +91,16 @@ class Identity(models.Model):
         constraints = [
             models.UniqueConstraint(fields=['provider', 'subject'], name='accounts_identity_provider_subject_unique'),
         ]
+
+
+class Feedback(models.Model):
+    class Type(models.TextChoices):
+        BUG = 'bug', 'Bug'
+        GENERAL = 'general', 'General'
+        POSITIVE = 'positive', 'Positive'
+        NEGATIVE = 'negative', 'Negative'
+
+    type = models.CharField(max_length=10, choices=Type.choices)
+    text = models.TextField()
+    user = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, related_name='feedback')
+    created_at = models.DateTimeField(auto_now_add=True)
