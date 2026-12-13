@@ -415,6 +415,13 @@ class FollowListTests(TestCase):
         profile = APIClient().get('/api/accounts/users/star/').data
         self.assertEqual((profile['follower_count'], profile['following_count']), (0, 0))
 
+    def test_bad_paging_is_a_400_not_a_crash(self):
+        person('star')
+        for path in ('followers', 'following', 'reviews'):
+            for query in ('limit=abc', 'offset=-1', 'limit=-5'):
+                response = APIClient().get(f'/api/accounts/users/star/{path}/?{query}')
+                self.assertEqual(response.status_code, 400, f'{path}?{query}')
+
 
 class FollowTests(TestCase):
     def setUp(self):

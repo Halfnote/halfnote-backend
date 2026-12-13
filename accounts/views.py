@@ -13,6 +13,7 @@ from django.db.models import Case, Exists, IntegerField, OuterRef, Q, Value, Whe
 from django.db.models.functions import Lower
 from django.shortcuts import get_object_or_404
 from rest_framework import status
+from rest_framework.exceptions import ParseError
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.permissions import IsAuthenticated, AllowAny
 from rest_framework.response import Response
@@ -277,22 +278,33 @@ def profile(request):
         return Response({"error": f"Profile update failed: {str(e)}"}, status=500)
 
 
+def page(request):
+    try:
+        offset = int(request.GET.get("offset", 0))
+        limit = min(int(request.GET.get("limit", 20)), 50)
+    except ValueError:
+        raise ParseError("offset and limit must be whole numbers.")
+    if offset < 0 or limit < 0:
+        raise ParseError("offset and limit can't be negative.")
+    return slice(offset, offset + limit)
+
+
+def onboarded_user(username):
+    return get_object_or_404(User, username=username, onboarded_at__isnull=False)
+
+
 @api_view(["GET"])
 @permission_classes([AllowAny])
 def user_reviews(request, username):
     """Get reviews by a specific user with optimized queries"""
     user = get_object_or_404(User, username=username)
 
-    # Pagination parameters
-    offset = int(request.GET.get("offset", 0))
-    limit = min(int(request.GET.get("limit", 20)), 50)  # Cap at 50 items
-
     # Optimized query with all necessary prefetching
     reviews = (
         Review.objects.filter(user=user)
         .select_related("album", "user", "favorite_song")
         .prefetch_related("user_genres", "likes__user", "comments__user")
-        .order_by("-created_at")[offset : offset + limit]
+        .order_by("-created_at")[page(request)]
     )
 
     serializer = ReviewSerializer(reviews, many=True, context={"request": request})
@@ -303,14 +315,10 @@ def user_reviews(request, username):
 @permission_classes([AllowAny])
 def user_profile(request, username):
     """Get public user profile"""
-    user = get_object_or_404(User, username=username, onboarded_at__isnull=False)
+    user = onboarded_user(username)
     data = UserProfileSerializer(user, context={"request": request}).data
     data.pop("email")
     return Response({**data, "cached": False})
-
-
-def onboarded_user(username):
-    return get_object_or_404(User, username=username, onboarded_at__isnull=False)
 
 
 def people(queryset, request):
@@ -323,12 +331,6 @@ def people(queryset, request):
     else:
         is_following = Value(False)
     return queryset.filter(onboarded_at__isnull=False).annotate(is_following=is_following)
-
-
-def page(request):
-    offset = int(request.GET.get("offset", 0))
-    limit = min(int(request.GET.get("limit", 20)), 50)
-    return slice(offset, offset + limit)
 
 
 @api_view(["POST", "DELETE"])
