@@ -8,8 +8,8 @@ from django.utils import timezone
 User = get_user_model()
 
 class UserProfileSerializer(serializers.ModelSerializer):
-    follower_count = serializers.SerializerMethodField()
-    following_count = serializers.SerializerMethodField()
+    follower_count = serializers.IntegerField(read_only=True)
+    following_count = serializers.IntegerField(read_only=True)
     review_count = serializers.SerializerMethodField()
     pinned_reviews = serializers.SerializerMethodField()
     favorite_albums = serializers.SerializerMethodField()
@@ -101,12 +101,6 @@ class UserProfileSerializer(serializers.ModelSerializer):
                 validated_data['favorite_genres'] = []
         return super().update(instance, validated_data)
     
-    def get_follower_count(self, obj):
-        return obj.followers.count()
-    
-    def get_following_count(self, obj):
-        return obj.following.count()
-    
     def get_review_count(self, obj):
         return Review.objects.filter(user=obj).count()
     
@@ -156,68 +150,17 @@ class UserProfileSerializer(serializers.ModelSerializer):
             return request.user.following.filter(id=obj.id).exists()
         return False
 
-class UserFollowSerializer(serializers.ModelSerializer):
-    follower_count = serializers.SerializerMethodField()
-    following_count = serializers.SerializerMethodField()
-    review_count = serializers.SerializerMethodField()
+class PersonSerializer(serializers.ModelSerializer):
+    """One row in a followers / following list or people search. Querysets come from views.people()."""
     display_name = serializers.SerializerMethodField()
-    is_following = serializers.SerializerMethodField()
-    
-    class Meta:
-        model = User
-        fields = ['id', 'username', 'display_name', 'avatar', 'avatar_preset', 'bio', 'follower_count', 'following_count', 'review_count', 'is_following', 'is_staff']
-    
-    def get_display_name(self, obj):
-        """Return the name if available, otherwise username"""
-        return obj.name if obj.name else obj.username
-    
-    def get_follower_count(self, obj):
-        # Use prefetched data if available, otherwise count
-        if hasattr(obj, 'prefetched_follower_count'):
-            return obj.prefetched_follower_count
-        return obj.followers.count()
-    
-    def get_following_count(self, obj):
-        # Use prefetched data if available, otherwise count
-        if hasattr(obj, 'prefetched_following_count'):
-            return obj.prefetched_following_count
-        return obj.following.count()
-    
-    def get_review_count(self, obj):
-        # Use prefetched data if available, otherwise count
-        if hasattr(obj, 'prefetched_review_count'):
-            return obj.prefetched_review_count
-        from music.models import Review
-        return Review.objects.filter(user=obj).count()
-    
-    def get_is_following(self, obj):
-        request = self.context.get('request')
-        if request and request.user.is_authenticated and request.user != obj:
-            # Use prefetched data if available
-            if hasattr(obj, 'prefetched_is_following'):
-                return obj.prefetched_is_following
-            return request.user.following.filter(id=obj.id).exists()
-        return False
+    is_following = serializers.BooleanField(read_only=True)
 
-class UserSerializer(serializers.ModelSerializer):
-    follower_count = serializers.SerializerMethodField()
-    following_count = serializers.SerializerMethodField()
-    review_count = serializers.SerializerMethodField()
-    
     class Meta:
         model = User
-        fields = ['id', 'username', 'name', 'bio', 'location', 'avatar', 'avatar_preset', 'follower_count', 'following_count', 'review_count', 'is_staff']
-        read_only_fields = ['id', 'is_staff']
-    
-    def get_follower_count(self, obj):
-        return obj.followers.count()
-    
-    def get_following_count(self, obj):
-        return obj.following.count()
-    
-    def get_review_count(self, obj):
-        from music.models import Review
-        return Review.objects.filter(user=obj).count()
+        fields = ['id', 'username', 'display_name', 'avatar', 'avatar_preset', 'is_following']
+
+    def get_display_name(self, obj):
+        return obj.name or obj.username
 
 class FeedbackSerializer(serializers.ModelSerializer):
     class Meta:

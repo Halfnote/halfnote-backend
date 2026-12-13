@@ -66,6 +66,14 @@ class User(AbstractUser):
         max_length=20, null=True, blank=True, choices=AVATAR_PRESETS
     )
 
+    @property
+    def follower_count(self):
+        return self.followers.filter(onboarded_at__isnull=False).count()
+
+    @property
+    def following_count(self):
+        return self.following.filter(onboarded_at__isnull=False).count()
+
     class Meta(AbstractUser.Meta):
         swappable = "AUTH_USER_MODEL"
         constraints = [

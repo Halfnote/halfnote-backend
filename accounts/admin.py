@@ -15,7 +15,7 @@ class UserAdmin(BaseUserAdmin):
             'description': 'User profile information and preferences'
         }),
         ('Social', {
-            'fields': ('following', 'followers_count', 'following_count'),
+            'fields': ('following', 'follower_count', 'following_count'),
             'description': 'Social connections and follower information'
         }),
         ('Permissions', {
@@ -36,7 +36,7 @@ class UserAdmin(BaseUserAdmin):
     # Enhanced list display with more useful information
     list_display = (
         'username', 'email', 'full_name', 'avatar_thumbnail', 
-        'review_count', 'followers_count', 'following_count',
+        'review_count', 'follower_count', 'following_count',
         'is_staff', 'is_active', 'date_joined'
     )
     
@@ -54,7 +54,7 @@ class UserAdmin(BaseUserAdmin):
     
     # Read-only fields for calculated values
     readonly_fields = (
-        'avatar_preview', 'followers_count', 'following_count', 
+        'avatar_preview', 'follower_count', 'following_count', 
         'review_count', 'total_likes_received', 'last_login', 'date_joined'
     )
     
@@ -88,16 +88,6 @@ class UserAdmin(BaseUserAdmin):
             return f"{obj.first_name} {obj.last_name}".strip()
         return obj.username
     full_name.short_description = 'Name'
-    
-    def followers_count(self, obj):
-        """Count of followers"""
-        return obj.followers.count()
-    followers_count.short_description = 'Followers'
-    
-    def following_count(self, obj):
-        """Count of users being followed"""
-        return obj.following.count()
-    following_count.short_description = 'Following'
     
     def review_count(self, obj):
         """Count of reviews written"""

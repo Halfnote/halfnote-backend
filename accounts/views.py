@@ -9,9 +9,11 @@ from django.contrib.auth import authenticate, get_user_model
 from django.core.exceptions import ValidationError
 from django.core.validators import validate_email
 from django.db import IntegrityError, transaction
+from django.db.models import Case, Exists, IntegerField, OuterRef, Q, Value, When
 from django.db.models.functions import Lower
 from django.shortcuts import get_object_or_404
 from rest_framework import status
+from rest_framework.exceptions import ParseError
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.permissions import IsAuthenticated, AllowAny
 from rest_framework.response import Response
@@ -22,7 +24,7 @@ from rest_framework_simplejwt.views import TokenRefreshView
 from . import social
 from .models import Identity
 from .validators import validate_password, validate_username
-from .serializers import FeedbackSerializer, UserProfileSerializer, UserFollowSerializer, UserSerializer
+from .serializers import FeedbackSerializer, PersonSerializer, UserProfileSerializer
 from music.models import Review
 from music.serializers import AlbumSerializer, ReviewSerializer
 from music.views import import_album_from_discogs, validation_error
@@ -276,22 +278,33 @@ def profile(request):
         return Response({"error": f"Profile update failed: {str(e)}"}, status=500)
 
 
+def page(request):
+    try:
+        offset = int(request.GET.get("offset", 0))
+        limit = min(int(request.GET.get("limit", 20)), 50)
+    except ValueError:
+        raise ParseError("offset and limit must be whole numbers.")
+    if offset < 0 or limit < 0:
+        raise ParseError("offset and limit can't be negative.")
+    return slice(offset, offset + limit)
+
+
+def onboarded_user(username):
+    return get_object_or_404(User, username=username, onboarded_at__isnull=False)
+
+
 @api_view(["GET"])
 @permission_classes([AllowAny])
 def user_reviews(request, username):
     """Get reviews by a specific user with optimized queries"""
     user = get_object_or_404(User, username=username)
 
-    # Pagination parameters
-    offset = int(request.GET.get("offset", 0))
-    limit = min(int(request.GET.get("limit", 20)), 50)  # Cap at 50 items
-
     # Optimized query with all necessary prefetching
     reviews = (
         Review.objects.filter(user=user)
         .select_related("album", "user", "favorite_song")
         .prefetch_related("user_genres", "likes__user", "comments__user")
-        .order_by("-created_at")[offset : offset + limit]
+        .order_by("-created_at")[page(request)]
     )
 
     serializer = ReviewSerializer(reviews, many=True, context={"request": request})
@@ -302,34 +315,42 @@ def user_reviews(request, username):
 @permission_classes([AllowAny])
 def user_profile(request, username):
     """Get public user profile"""
-    user = get_object_or_404(User, username=username, onboarded_at__isnull=False)
+    user = onboarded_user(username)
     data = UserProfileSerializer(user, context={"request": request}).data
     data.pop("email")
     return Response({**data, "cached": False})
 
 
+def people(queryset, request):
+    """Onboarded users, each annotated with whether the caller follows them."""
+    if request.user.is_authenticated:
+        follows = User.following.through.objects.filter(
+            from_user_id=request.user.pk, to_user_id=OuterRef("pk")
+        )
+        is_following = Exists(follows)
+    else:
+        is_following = Value(False)
+    return queryset.filter(onboarded_at__isnull=False).annotate(is_following=is_following)
+
+
 @api_view(["POST", "DELETE"])
 @permission_classes([IsAuthenticated])
 def follow_user(request, username):
-    """Follow or unfollow a user"""
-    target_user = get_object_or_404(User, username=username)
+    target_user = onboarded_user(username)
 
     if target_user == request.user:
         return Response({"error": "Cannot follow yourself"}, status=400)
 
     if request.method == "POST":
         request.user.following.add(target_user)
-        action = "followed"
-    else:  # DELETE
+    else:
         request.user.following.remove(target_user)
-        action = "unfollowed"
 
     return Response(
         {
-            "action": action,
-            "target_user": username,
-            "following_count": request.user.following.count(),
-            "followers_count": target_user.followers.count(),
+            "following": request.method == "POST",
+            "follower_count": target_user.follower_count,
+            "following_count": request.user.following_count,
         }
     )
 
@@ -337,73 +358,40 @@ def follow_user(request, username):
 @api_view(["GET"])
 @permission_classes([AllowAny])
 def user_followers(request, username):
-    """Get user's followers with optimized queries"""
-    user = get_object_or_404(User, username=username)
-
-    offset = int(request.GET.get("offset", 0))
-    limit = min(int(request.GET.get("limit", 20)), 50)  # Cap at 50 items
-
-    # Optimized query with prefetching (avatar is an ImageField, not relational)
-    followers = user.followers.order_by("username").prefetch_related("followers", "following")[
-        offset : offset + limit
-    ]
-
-    serializer = UserFollowSerializer(
-        followers, many=True, context={"request": request}
-    )
-
-    # Return array directly as expected by frontend
-    return Response(serializer.data)
+    user = onboarded_user(username)
+    rows = people(user.followers.order_by("username"), request)[page(request)]
+    return Response(PersonSerializer(rows, many=True).data)
 
 
 @api_view(["GET"])
 @permission_classes([AllowAny])
 def user_following(request, username):
-    """Get users that this user follows with optimized queries"""
-    user = get_object_or_404(User, username=username)
-
-    offset = int(request.GET.get("offset", 0))
-    limit = min(int(request.GET.get("limit", 20)), 50)  # Cap at 50 items
-
-    # Optimized query with prefetching (avatar is an ImageField, not relational)
-    following = user.following.order_by("username").prefetch_related("followers", "following")[
-        offset : offset + limit
-    ]
-
-    serializer = UserFollowSerializer(
-        following, many=True, context={"request": request}
-    )
-
-    # Return array directly as expected by frontend
-    return Response(serializer.data)
-
-
-# ============================================================================
-# MISSING VIEWS THAT FRONTEND EXPECTS
-# ============================================================================
-
-
-@api_view(["POST", "DELETE"])
-@permission_classes([IsAuthenticated])
-def unfollow_user(request, username):
-    """Unfollow a user (same as DELETE on follow_user)"""
-    return follow_user(request, username)
+    user = onboarded_user(username)
+    rows = people(user.following.order_by("username"), request)[page(request)]
+    return Response(PersonSerializer(rows, many=True).data)
 
 
 @api_view(["GET"])
 @permission_classes([AllowAny])
 def search_users(request):
-    """Search for users"""
-    query = request.GET.get("q", "")
-    if not query:
+    query = request.GET.get("q", "").strip()
+    if len(query) < 2:
         return Response({"users": []})
 
-    users = User.objects.filter(username__icontains=query, onboarded_at__isnull=False)[
-        :20
-    ]
-    serializer = UserSerializer(users, many=True, context={"request": request})
-
-    return Response({"users": serializer.data})
+    matches = User.objects.filter(
+        Q(username__istartswith=query)
+        | Q(name__istartswith=query)
+        | Q(name__icontains=f" {query}")
+    ).exclude(pk=request.user.pk)
+    rank = Case(
+        When(username__iexact=query, then=0),
+        When(is_following=True, then=1),
+        When(username__istartswith=query, then=2),
+        default=3,
+        output_field=IntegerField(),
+    )
+    users = people(matches, request).annotate(rank=rank).order_by("rank", "username")[:20]
+    return Response({"users": PersonSerializer(users, many=True).data})
 
 
 @api_view(["GET", "PUT"])
