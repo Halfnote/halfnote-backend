@@ -98,7 +98,7 @@ class ArtistAdmin(admin.ModelAdmin):
 @admin.register(Album)
 class AlbumAdmin(admin.ModelAdmin):
     list_display = ('album_thumbnail', 'title', 'artist', 'year', 'genres_display', 'review_count', 'avg_rating', 'created_at')
-    list_filter = ('year', 'genres', 'created_at')
+    list_filter = ('in_crate_pool', 'year', 'genres', 'created_at')
     search_fields = ('title', 'artist', 'discogs_id')
     readonly_fields = ('id', 'created_at', 'updated_at', 'discogs_id', 'album_cover', 'review_count', 'avg_rating', 'total_likes')
     filter_horizontal = ('genres',)
@@ -106,7 +106,7 @@ class AlbumAdmin(admin.ModelAdmin):
     
     fieldsets = (
         ('Basic Info', {
-            'fields': ('title', 'artist', 'year', 'discogs_id')
+            'fields': ('title', 'artist', 'year', 'discogs_id', 'in_crate_pool')
         }),
         ('Cover Art', {
             'fields': ('cover_url', 'album_cover'),
