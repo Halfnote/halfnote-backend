@@ -251,7 +251,34 @@ class SearchCacheTests(TestCase):
         with patch('music.views.request_discogs_search', return_value=[]) as discogs:
             for q in ['Radiohead  OK', 'radiohead ok', '  RADIOHEAD ok ']:
                 self.search(q)
-        discogs.assert_called_once_with('radiohead ok')
+        discogs.assert_called_once_with('radiohead ok', 'q')
+
+
+class SearchTypeTests(TestCase):
+    def setUp(self):
+        cache.clear()
+        Album.objects.create(title='Drake Equation', artist='Tub Ring', discogs_id='1')
+        Album.objects.create(title='Views', artist='Drake', discogs_id='2')
+
+    def search(self, **params):
+        hits = {'results': []}
+        with patch('music.views.requests.get', return_value=SimpleNamespace(ok=True, json=lambda: hits)) as get:
+            response = APIClient().get('/api/music/search/', {'q': 'drake', **params})
+        sent = get.call_args.kwargs['params'] if get.called else None
+        return sent, [r['title'] for r in response.json()['results']]
+
+    def test_artist_and_album_searches_use_their_own_filter_and_cache(self):
+        album_params, album_titles = self.search()
+        artist_params, artist_titles = self.search(type='artist')
+        self.assertEqual(album_params, {'q': 'drake', 'type': 'master', 'per_page': 25})
+        self.assertEqual(artist_params, {'artist': 'drake', 'type': 'master', 'per_page': 25})
+        self.assertEqual(album_titles, ['Drake Equation', 'Views'])
+        self.assertEqual(artist_titles, ['Views'])
+        self.assertIsNone(self.search(type='artist')[0])
+
+    def test_unknown_type_is_rejected(self):
+        response = APIClient().get('/api/music/search/', {'q': 'drake', 'type': 'per_page'})
+        self.assertEqual(response.status_code, 400)
 
 
 class SearchFreshnessTests(TestCase):

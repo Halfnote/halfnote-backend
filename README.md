@@ -228,7 +228,9 @@ const userReviews = await fetch('/api/accounts/users/viv360/reviews/', {
 ## 🎵 Music & Albums
 
 ### Search Albums
-**GET** `/api/music/search/?q={query}`
+**GET** `/api/music/search/?q={query}&type={q|artist}`
+
+`type` defaults to `q`, which matches titles and artists. `artist` matches artist names only.
 
 ```javascript
 const searchResults = await fetch('/api/music/search/?q=Radiohead+OK+Computer', {
@@ -1247,7 +1249,7 @@ For optimal performance in production, configure Redis Cloud:
 ### Music & Album Endpoints
 | Method | Endpoint | Description | Auth Required |
 |--------|----------|-------------|---------------|
-| GET | `/api/music/search/?q={query}` | Search albums via Discogs | Yes |
+| GET | `/api/music/search/?q={query}&type={q\|artist}` | Search albums via Discogs | Yes |
 | GET | `/api/music/albums/{discogs_id}/` | Get album details | Yes |
 | GET | `/api/music/genres/` | Get available genres | No |
 
