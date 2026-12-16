@@ -31,6 +31,7 @@ class Artist(models.Model):
     # Primary identifiers
     discogs_id = models.CharField(max_length=50, unique=True, db_index=True)
     name = models.CharField(max_length=255, help_text="Main artist name")
+    discogs_name = models.CharField(max_length=255, blank=True, default='', db_default='', help_text='Exact Discogs name, e.g. "Dave (13)"')
     real_name = models.CharField(max_length=255, blank=True, help_text="Real name if different from stage name")
 
     # Biography and description
@@ -63,6 +64,14 @@ class Artist(models.Model):
             models.Index(fields=['discogs_id']),
         ]
 
+
+class ArtistFollow(models.Model):
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='artist_follows')
+    artist = models.ForeignKey(Artist, on_delete=models.CASCADE, related_name='follows')
+    created_at = models.DateTimeField(default=timezone.now)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=['user', 'artist'], name='artist_follow_once_per_user')]
 
 
 class Album(models.Model):

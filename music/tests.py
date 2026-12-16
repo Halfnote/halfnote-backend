@@ -11,8 +11,8 @@ from django.test import TestCase
 from django.utils import timezone
 from rest_framework.test import APIClient
 
-from music.models import Activity, Album, Comment, Genre, OnThisDay, Review, ReviewLike, Song, fill_songs
-from music.services import DISCOGS_CALLS_PER_MINUTE, ExternalMusicService, discogs_budget_left
+from music.models import Activity, Album, Artist, ArtistFollow, Comment, Genre, OnThisDay, Review, ReviewLike, Song, fill_songs
+from music.services import DISCOGS_CALLS_PER_MINUTE, DiscogsUnavailable, ExternalMusicService, discogs_budget_left
 from music.views import request_discogs_search
 
 User = get_user_model()
@@ -129,7 +129,6 @@ DISCOGS_ALBUM = {
 }
 
 
-@patch.object(ExternalMusicService, 'search_artist', return_value=None)
 @patch.object(ExternalMusicService, 'get_album_details', return_value=DISCOGS_ALBUM)
 class DiscogsImportTests(TestCase):
     def setUp(self):
@@ -158,8 +157,7 @@ class DiscogsImportTests(TestCase):
 
 @patch.object(ExternalMusicService, 'get_artist_details', return_value={
     'discogs_id': '42', 'name': 'Radiohead', 'primary_image_url': 'https://example.com/artist.jpg'})
-@patch.object(ExternalMusicService, 'search_artist', return_value='42')
-@patch.object(ExternalMusicService, 'get_album_details', return_value=DISCOGS_ALBUM)
+@patch.object(ExternalMusicService, 'get_album_details', return_value={**DISCOGS_ALBUM, 'artist_id': 42})
 class AlbumArtistPhotoTests(TestCase):
     def setUp(self):
         cache.clear()
@@ -170,7 +168,7 @@ class AlbumArtistPhotoTests(TestCase):
         self.client.get('/api/music/albums/777/')
 
         self.assertEqual(Album.objects.get(discogs_id='777').artist_photo_url, 'https://example.com/artist.jpg')
-        self.assertEqual([m.call_count for m in mocks], [1, 1, 1])
+        self.assertEqual([m.call_count for m in mocks], [1, 1])
 
 
 def discogs_label_response(endpoint, params=None):
@@ -197,11 +195,35 @@ class ReleaseFallbackTests(TestCase):
         self.assertEqual((album['title'], endpoints), ('Legendary Love', ['masters/39018578', 'releases/39018578']))
 
     def test_other_master_errors_do_not_fall_back_to_a_release(self):
-        album, endpoints = self.details(discogs_error(429))
-        self.assertEqual((album, endpoints), (None, ['masters/39018578']))
+        with self.assertRaises(DiscogsUnavailable):
+            self.details(discogs_error(429))
 
 
-@patch.object(ExternalMusicService, 'search_artist', return_value=None)
+class DiscogsUnavailableTests(TestCase):
+    def setUp(self):
+        cache.clear()
+        self.client = client_for(User.objects.create_user(username='u', password='pw'))
+
+    def test_unsaved_pages_are_503_when_discogs_is_busy_and_404_when_it_has_no_record(self):
+        calls = [
+            lambda: self.client.get('/api/music/albums/5/'),
+            lambda: self.client.post('/api/music/albums/5/review/', {'rating': 8}, format='json'),
+            lambda: self.client.get('/api/music/artists/5/'),
+        ]
+        for error, status in ((discogs_error(429), 503), (requests.exceptions.ConnectTimeout(), 503), (discogs_error(404), 404)):
+            with patch.object(ExternalMusicService, '_make_request', side_effect=error):
+                for call in calls:
+                    response = call()
+                    self.assertEqual((response.status_code, list(response.data)), (status, ['error']))
+
+    def test_album_still_saves_when_only_the_artist_lookup_fails(self):
+        details = {**DISCOGS_ALBUM, 'artist_id': 42}
+        with patch.object(ExternalMusicService, 'get_album_details', return_value=details), \
+                patch.object(ExternalMusicService, '_make_request', side_effect=discogs_error(429)):
+            self.assertEqual(self.client.get('/api/music/albums/777/').status_code, 200)
+        self.assertIsNone(Album.objects.get(discogs_id='777').artist_rel)
+
+
 @patch.object(ExternalMusicService, '_make_request', side_effect=discogs_label_response)
 class AlbumLabelTests(TestCase):
     def test_album_detail_returns_label_without_discogs_suffix(self, *_):
@@ -270,8 +292,8 @@ class SearchTypeTests(TestCase):
     def test_artist_and_album_searches_use_their_own_filter_and_cache(self):
         album_params, album_titles = self.search()
         artist_params, artist_titles = self.search(type='artist')
-        self.assertEqual(album_params, {'q': 'drake', 'type': 'master', 'per_page': 25})
-        self.assertEqual(artist_params, {'artist': 'drake', 'type': 'master', 'per_page': 25})
+        self.assertEqual(album_params, {'q': 'drake', 'type': 'master', 'per_page': 50})
+        self.assertEqual(artist_params, {'artist': 'drake', 'type': 'master', 'per_page': 50})
         self.assertEqual(album_titles, ['Drake Equation', 'Views'])
         self.assertEqual(artist_titles, ['Views'])
         self.assertIsNone(self.search(type='artist')[0])
@@ -586,7 +608,6 @@ class ActivityHeadlineTests(TestCase):
         self.assertEqual((details['headline'], details['body'], details['rating']), (headline, 'More', None))
 
 
-@patch.object(ExternalMusicService, 'search_artist', return_value=None)
 @patch.object(ExternalMusicService, 'get_album_details', return_value=DISCOGS_ALBUM)
 class RecentlyViewedTests(TestCase):
     url = '/api/music/recently-viewed/'
@@ -620,7 +641,7 @@ class RecentlyViewedTests(TestCase):
         self.view('3')
         self.assertEqual(self.ids(), [3, 11, 10, 9, 8, 7, 6, 5, 4, 2])
 
-    def test_unknown_album_is_404(self, details, _):
+    def test_unknown_album_is_404(self, details):
         details.return_value = None
         self.assertEqual(self.view('999').status_code, 404)
 
@@ -913,7 +934,6 @@ TRACKS = [
 ]
 
 
-@patch.object(ExternalMusicService, 'search_artist', return_value=None)
 @patch.object(ExternalMusicService, 'get_album_details', return_value={**DISCOGS_ALBUM, 'tracklist': TRACKS})
 class SongImportTests(TestCase):
     def setUp(self):
@@ -1169,3 +1189,210 @@ class FillCratePoolTests(TestCase):
         rock = sum(a.discogs_genres == ['Rock'] for a in pool)
         self.assertEqual(pool.count(), 200)
         self.assertLessEqual(abs(rock - 25), 4)
+
+
+def discogs_master(id, title, year='2000', format=('CD', 'Album'), style=('Indie Rock',)):
+    return {'id': id, 'title': title, 'year': year, 'format': list(format), 'style': list(style), 'genre': ['Rock'],
+            'cover_image': f'https://example.com/{id}.jpg'}
+
+
+class ArtistPageTests(TestCase):
+    def setUp(self):
+        cache.clear()
+        self.artist = Artist.objects.create(discogs_id='468108', name='Dave', discogs_name='Dave (13)', members=[
+            {'id': 1, 'name': 'Gone', 'active': False}, {'id': 2, 'name': 'Here', 'active': True}])
+        self.users = [User.objects.create_user(username=f'u{i}', password='pw', onboarded_at=timezone.now()) for i in range(3)]
+
+    def page(self, hits=(), user=None, discogs_id='468108'):
+        client = client_for(user) if user else APIClient()
+        with patch('music.views.request_discogs_search', return_value=hits) as discogs:
+            response = client.get(f'/api/music/artists/{discogs_id}/')
+        self.discogs = discogs
+        return response
+
+    def titles(self, hits):
+        return [a['title'] for a in self.page(hits).data['albums']]
+
+    def save_album(self, discogs_id, **fields):
+        return Album.objects.create(discogs_id=discogs_id, artist='Dave', artist_rel=self.artist, **{'title': discogs_id, **fields})
+
+    def test_lists_only_exact_name_studio_and_live_albums_newest_first(self):
+        hits = [
+            discogs_master(1, 'Dave (13) - Psychodrama', '2019'),
+            discogs_master(2, 'Dave (403) - Other Dave', '2020'),
+            discogs_master(3, 'Dave Brubeck - Time Out', '1959'),
+            discogs_master(4, 'Dave (13) - Hits', '2022', ['CD', 'Compilation']),
+            discogs_master(5, 'Dave (13) - Bootleg', '2022', ['Vinyl', 'Unofficial Release']),
+            discogs_master(6, 'Dave (13) - Undated', None),
+            discogs_master(7, 'Dave (13) - Live - Leeds', '2023'),
+        ]
+        self.assertEqual(self.titles(hits), ['Live - Leeds', 'Psychodrama', 'Undated'])
+
+    def test_saved_albums_are_always_listed_once(self):
+        self.save_album('1', title='Psychodrama', year=2019)
+        self.save_album('4', title='Hits', year=2022)
+        hits = [discogs_master(1, 'Dave (13) - Psychodrama', '2019'),
+                discogs_master(4, 'Dave (13) - Hits', '2022', ['Compilation'])]
+        self.assertEqual(self.titles(hits), ['Hits', 'Psychodrama'])
+
+    def test_discogs_failure_falls_back_to_saved_albums_then_recovers(self):
+        self.save_album('9', title='Saved')
+        data = self.page(None).data
+        self.assertEqual(([a['title'] for a in data['albums']], data['discography_complete']), (['Saved'], False))
+        data = self.page([discogs_master(1, 'Dave (13) - Psychodrama')]).data
+        self.assertEqual((len(data['albums']), data['discography_complete']), (2, True))
+        self.page(None)
+        self.discogs.assert_not_called()
+
+    def test_stats_match_album_sheets_with_repeat_and_unrated_reviews(self):
+        one, two = self.save_album('1'), self.save_album('2')
+        a, b, c = self.users
+        now = timezone.now()
+        Review.objects.create(album=one, user=a, rating=2, created_at=now - timedelta(days=2))
+        Review.objects.create(album=one, user=a, rating=9, created_at=now - timedelta(days=1))
+        Review.objects.create(album=one, user=a, headline='No rating', created_at=now)
+        Review.objects.create(album=one, user=b, rating=6)
+        Review.objects.create(album=one, user=c, headline='No rating')
+        Review.objects.create(album=two, user=a, rating=3)
+        data = self.page().data
+        for row in data['albums']:
+            sheet = APIClient().get(f"/api/music/albums/{row['discogs_id']}/").data
+            self.assertEqual((row['review_count'], row['average_rating']), (sheet['review_count'], sheet['average_rating']))
+        self.assertEqual((data['review_count'], data['average_rating']), (4, 6))
+
+    def test_unreviewed_artist_has_empty_stats(self):
+        data = self.page([discogs_master(1, 'Dave (13) - Psychodrama')]).data
+        self.assertEqual((data['review_count'], data['average_rating'], data['top_reviews']), (0, None, []))
+        self.assertEqual(data['albums'][0], {
+            'discogs_id': '1', 'title': 'Psychodrama', 'year': 2000, 'cover_url': 'https://example.com/1.jpg',
+            'review_count': 0, 'average_rating': None})
+        self.assertEqual(data['artist'], {'discogs_id': '468108', 'name': 'Dave', 'image_url': None, 'genre': 'Indie Rock'})
+
+    def test_top_reviews_are_the_three_most_liked_with_text(self):
+        album = self.save_album('1')
+        reviews = [Review.objects.create(album=album, user=self.users[0], headline=f'r{i}') for i in range(4)]
+        silent = Review.objects.create(album=album, user=self.users[0], rating=5)
+        for review, likers in ((reviews[0], 2), (silent, 3), (reviews[1], 1)):
+            for user in self.users[:likers]:
+                ReviewLike.objects.create(review=review, user=user)
+        top = self.page(user=self.users[0]).data['top_reviews']
+        self.assertEqual([(c['review']['headline'], c['review']['is_liked']) for c in top],
+                         [('r0', True), ('r1', True), ('r3', False)])
+        self.assertEqual(len(self.page().data['top_reviews']), 3)
+
+    def test_members_list_current_first_with_photos_of_saved_artists(self):
+        Artist.objects.create(discogs_id='2', name='Here', primary_image_url='https://example.com/here.jpg')
+        self.assertEqual(self.page().data['members'], [
+            {'discogs_id': '2', 'name': 'Here', 'active': True, 'image_url': 'https://example.com/here.jpg'},
+            {'discogs_id': '1', 'name': 'Gone', 'active': False, 'image_url': None}])
+
+    def test_first_visit_saves_the_artist_and_fills_a_blank_discogs_name(self):
+        record = {'name': 'Low (2)', 'images': [], 'members': []}
+        Artist.objects.create(discogs_id='8', name='Low')
+        with patch.object(ExternalMusicService, '_make_request', return_value=record):
+            for discogs_id in ('7', '8'):
+                self.assertEqual(self.page(discogs_id=discogs_id).data['artist']['name'], 'Low')
+                self.assertEqual(Artist.objects.get(discogs_id=discogs_id).discogs_name, 'Low (2)')
+                self.assertEqual(self.discogs.call_args.args[0], 'Low')
+
+    def test_unknown_various_internal_and_malformed_ids_are_404(self):
+        with patch.object(ExternalMusicService, 'get_artist_details', return_value=None) as details:
+            for discogs_id in ('999', '194', str(self.artist.pk), 'The Strokes', '0468108'):
+                self.assertEqual(self.page(discogs_id=discogs_id).status_code, 404, discogs_id)
+        self.assertNotIn('194', [c.args[0] for c in details.call_args_list])
+
+    def test_follow_and_unfollow_are_safe_to_repeat(self):
+        url = '/api/music/artists/468108/follow/'
+        client = client_for(self.users[0])
+        for _ in range(2):
+            self.assertEqual(client.post(url).data, {'following': True, 'follower_count': 1})
+        self.assertEqual(ArtistFollow.objects.count(), 1)
+        self.assertTrue(self.page(user=self.users[0]).data['is_following'])
+        self.assertFalse(self.page(user=self.users[1]).data['is_following'])
+        self.assertFalse(self.page().data['is_following'])
+        for _ in range(2):
+            self.assertEqual(client.delete(url).data, {'following': False, 'follower_count': 0})
+
+    def test_follow_needs_login_and_a_saved_artist(self):
+        self.assertEqual(APIClient().post('/api/music/artists/468108/follow/').status_code, 401)
+        self.assertEqual(client_for(self.users[0]).post('/api/music/artists/999/follow/').status_code, 404)
+
+    def test_followers_who_have_not_onboarded_are_not_counted(self):
+        ArtistFollow.objects.create(artist=self.artist, user=User.objects.create_user(username='new', password='pw'))
+        self.assertEqual(self.page().data['follower_count'], 0)
+
+
+class ArtistSearchTests(TestCase):
+    def setUp(self):
+        cache.clear()
+
+    def search(self, hits, q='dave', client=None):
+        with patch('music.views.request_discogs_search', return_value=hits) as discogs:
+            response = (client or APIClient()).get('/api/music/artists/search/', {'q': q})
+        self.calls = discogs.call_count
+        return response
+
+    def hit(self, id, title, image='https://example.com/x.jpg'):
+        return {'id': id, 'title': title, 'cover_image': image}
+
+    def names(self, *args, **kwargs):
+        return [(a['discogs_id'], a['name']) for a in self.search(*args, **kwargs).data['results']]
+
+    def test_keeps_photos_and_exact_names_then_adds_saved_artists(self):
+        Artist.objects.create(discogs_id='1', name='Dave Grohl')
+        Artist.objects.create(discogs_id='9', name='Dave Local')
+        spacer = 'https://st.discogs.com/images/spacer.gif'
+        hits = [self.hit(1, 'Dave Grohl'), self.hit(2, 'Dave (13)', spacer), self.hit(3, 'Dave Nobody', spacer), self.hit(194, 'Various')]
+        self.assertEqual(self.names(hits), [('1', 'Dave Grohl'), ('2', 'Dave'), ('9', 'Dave Local')])
+        self.assertEqual(Artist.objects.count(), 2)
+
+    def test_second_search_uses_the_cache_and_failure_is_not_cached(self):
+        self.assertEqual(self.names(None), [])
+        self.assertEqual(self.names([self.hit(1, 'Dave Grohl')]), [('1', 'Dave Grohl')])
+        self.assertEqual((self.names(None, q=' DAVE '), self.calls), ([('1', 'Dave Grohl')], 0))
+
+    def test_bad_queries_are_rejected(self):
+        for q in ('', ' ', 'a' * 101):
+            self.assertEqual(self.search([], q=q).status_code, 400)
+
+    def test_album_searches_do_not_use_up_the_artist_search_allowance(self):
+        client = APIClient()
+        with patch('music.views.request_discogs_search', return_value=[]):
+            for _ in range(31):
+                last = client.get('/api/music/search/', {'q': 'dave'})
+        self.assertEqual(last.status_code, 429)
+        codes = [self.search([], client=client).status_code for _ in range(31)]
+        self.assertEqual(codes[-2:], [200, 429])
+
+
+class ArtistLinkTests(TestCase):
+    def respond(self, endpoint, params=None):
+        records = {
+            'masters/1': {'artists': [{'id': 468108, 'name': 'Dave (13)'}], 'title': 'Psychodrama'},
+            'masters/2': {'artists': [{'id': 194, 'name': 'Various'}], 'title': 'Mix'},
+            'releases/3': {'artists': [{'id': 5, 'name': 'Somebody Else'}], 'title': 'Unrelated'},
+            'artists/468108': {'name': 'Dave (13)'},
+        }
+        if endpoint not in records:
+            raise discogs_error(404)
+        return records[endpoint]
+
+    def setUp(self):
+        cache.clear()
+        self.enterContext(patch.object(ExternalMusicService, '_make_request', side_effect=self.respond))
+
+    def test_import_links_by_discogs_id_and_leaves_various_unlinked(self):
+        Artist.objects.create(discogs_id='203017', name='Dave')
+        for discogs_id, artist_id in (('1', '468108'), ('2', None)):
+            rel = APIClient().get(f'/api/music/albums/{discogs_id}/').data['album']['artist_rel']
+            self.assertEqual(rel and rel['discogs_id'], artist_id)
+
+    def test_repair_relinks_wrong_artists_and_leaves_unknown_albums_alone(self):
+        wrong = Artist.objects.create(discogs_id='203017', name='Dave Grohl')
+        for discogs_id, artist in (('1', 'Dave'), ('2', 'Various'), ('3', 'Dave Grohl')):
+            Album.objects.create(discogs_id=discogs_id, title=discogs_id, artist=artist, artist_rel=wrong)
+        for _ in range(2):
+            call_command('repair_artist_links', stdout=StringIO())
+            self.assertEqual(dict(Album.objects.values_list('discogs_id', 'artist_rel__discogs_id')),
+                             {'1': '468108', '2': None, '3': '203017'})
+        self.assertEqual(Artist.objects.get(discogs_id='468108').discogs_name, 'Dave (13)')

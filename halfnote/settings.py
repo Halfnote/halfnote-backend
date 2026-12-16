@@ -152,6 +152,7 @@ REST_FRAMEWORK = {
     ],
     'DEFAULT_THROTTLE_RATES': {
         'search': '30/min',
+        'artist_search': '30/min',
     },
 }
 
