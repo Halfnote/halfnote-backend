@@ -43,7 +43,7 @@ logger = logging.getLogger(__name__)
 # SEARCH VIEWS
 # ============================================================================
 
-def request_discogs_search(query):
+def request_discogs_search(query, search_type='q'):
     """Discogs master search hits, or None when Discogs failed (429, timeout, outage) or the minute budget is spent."""
     if not discogs_budget_left():
         logger.warning("Discogs search skipped: minute budget spent")
@@ -52,7 +52,7 @@ def request_discogs_search(query):
         response = requests.get(
             f"{settings.DISCOGS_API_URL}/database/search",
             params={
-                "q": query,
+                search_type: query,
                 "type": "master",
                 "per_page": 25,
             },
@@ -73,6 +73,7 @@ def request_discogs_search(query):
 SEARCH_TTL = 60 * 60 * 24 * 7
 SEARCH_FRESH_FOR = 60 * 60 * 24
 SEARCH_MAX_LENGTH = 100
+SEARCH_TYPES = ('q', 'artist')
 
 
 class SearchThrottle(UserRateThrottle):
@@ -87,9 +88,12 @@ def with_average_ratings(results):
     return [{**r, 'average_rating': latest_rated_average(reviews[str(r['id'])])[0]} for r in results]
 
 
-def search_local_albums(query):
+def search_local_albums(query, search_type='q'):
     """Albums already in our database, most reviewed first, in the Discogs search result shape."""
-    albums = (Album.objects.filter(Q(title__icontains=query) | Q(artist__icontains=query))
+    matches = Q(artist__icontains=query)
+    if search_type == 'q':
+        matches |= Q(title__icontains=query)
+    albums = (Album.objects.filter(matches)
               .annotate(review_count=Count('reviews')).order_by('-review_count', 'title')[:LOCAL_RESULTS_LIMIT])
     return [{
         'id': int(a.discogs_id),
@@ -104,14 +108,16 @@ def search_local_albums(query):
     } for a in albums]
 
 
-def cached_discogs_albums(query):
-    key = f'search_v2_{hashlib.md5(query.encode()).hexdigest()}'
+def cached_discogs_albums(query, search_type='q'):
+    key_album = f"search_v2_album{hashlib.md5(query.encode()).hexdigest()}"
+    key_artist = f"search_v2_artist{hashlib.md5(query.encode()).hexdigest()}"
+    key = key_artist if search_type == 'artist' else key_album
     fetched_at, cached_albums = cache.get(key) or (None, None)
 
     if fetched_at and time.time() - fetched_at < SEARCH_FRESH_FOR:
         return cached_albums, 'hit'
 
-    albums = fetch_discogs_albums(query)
+    albums = fetch_discogs_albums(query, search_type)
     if albums is not None:
         cache.set(key, (time.time(), albums), SEARCH_TTL)
         return albums, 'miss'
@@ -131,12 +137,15 @@ def search(request):
         return Response({'error': 'Query parameter required'}, status=400)
     if len(query) > SEARCH_MAX_LENGTH:
         return Response({'error': f'Query must be at most {SEARCH_MAX_LENGTH} characters'}, status=400)
+    search_type = request.GET.get('type', 'q')
+    if search_type not in SEARCH_TYPES:
+        return Response({'error': "type must be 'q' or 'artist'"}, status=400)
 
     try:
-        discogs_albums, outcome = cached_discogs_albums(query)
+        discogs_albums, outcome = cached_discogs_albums(query, search_type)
         logger.info(f"Search cache {outcome}")
         seen = {r['id'] for r in discogs_albums}
-        results = discogs_albums + [r for r in search_local_albums(query) if r['id'] not in seen]
+        results = discogs_albums + [r for r in search_local_albums(query, search_type) if r['id'] not in seen]
         return Response({'results': with_average_ratings(results), 'cached': outcome in ('hit', 'stale')})
 
     except Exception as e:
@@ -144,9 +153,9 @@ def search(request):
         return Response({'error': 'Search failed'}, status=500)
 
 
-def fetch_discogs_albums(query):
+def fetch_discogs_albums(query, search_type='q'):
     """Discogs hits parsed into search results, or None when Discogs failed."""
-    results = request_discogs_search(query)
+    results = request_discogs_search(query, search_type)
     if results is None:
         return None
     processed_results = []
