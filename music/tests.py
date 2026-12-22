@@ -1,19 +1,24 @@
+from collections import Counter
 from datetime import timedelta
 from io import StringIO
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import requests
 from django.contrib.auth import get_user_model
 from django.core.cache import cache
 from django.core.management import call_command
-from django.test import TestCase
+from django.db import connection
+from django.db.migrations.executor import MigrationExecutor
+from django.test import TestCase, TransactionTestCase
 from django.utils import timezone
 from rest_framework.test import APIClient
 
 from music.models import Activity, Album, Artist, ArtistFollow, Comment, Genre, OnThisDay, Review, ReviewLike, Song, fill_songs
 from music.services import DISCOGS_CALLS_PER_MINUTE, DiscogsUnavailable, ExternalMusicService, discogs_budget_left
-from music.views import request_discogs_search
+from music.views import import_album_from_discogs, request_discogs_search
+from warehouse.models import Album as WarehouseAlbum, Artist as WarehouseArtist, Song as WarehouseSong
+from warehouse.store import upsert_albums, upsert_artists, upsert_songs
 
 User = get_user_model()
 
@@ -282,21 +287,21 @@ class SearchTypeTests(TestCase):
         Album.objects.create(title='Drake Equation', artist='Tub Ring', discogs_id='1')
         Album.objects.create(title='Views', artist='Drake', discogs_id='2')
 
-    def search(self, **params):
+    def search(self, q='drake', **params):
         hits = {'results': []}
         with patch('music.views.requests.get', return_value=SimpleNamespace(ok=True, json=lambda: hits)) as get:
-            response = APIClient().get('/api/music/search/', {'q': 'drake', **params})
+            response = APIClient().get('/api/music/search/', {'q': q, **params})
         sent = get.call_args.kwargs['params'] if get.called else None
         return sent, [r['title'] for r in response.json()['results']]
 
-    def test_artist_and_album_searches_use_their_own_filter_and_cache(self):
-        album_params, album_titles = self.search()
-        artist_params, artist_titles = self.search(type='artist')
-        self.assertEqual(album_params, {'q': 'drake', 'type': 'master', 'per_page': 50})
-        self.assertEqual(artist_params, {'artist': 'drake', 'type': 'master', 'per_page': 50})
-        self.assertEqual(album_titles, ['Drake Equation', 'Views'])
-        self.assertEqual(artist_titles, ['Views'])
-        self.assertIsNone(self.search(type='artist')[0])
+    def test_artist_and_album_searches_use_their_own_filter(self):
+        self.assertEqual(self.search(), (None, ['Drake Equation', 'Views']))
+        self.assertEqual(self.search(type='artist'), (None, ['Views']))
+
+    def test_artist_and_album_searches_use_their_own_discogs_filter_and_cache(self):
+        self.assertEqual(self.search('lorde')[0], {'q': 'lorde', 'type': 'master', 'per_page': 50})
+        self.assertEqual(self.search('lorde', type='artist')[0], {'artist': 'lorde', 'type': 'master', 'per_page': 50})
+        self.assertIsNone(self.search('lorde', type='artist')[0])
 
     def test_unknown_type_is_rejected(self):
         response = APIClient().get('/api/music/search/', {'q': 'drake', 'type': 'per_page'})
@@ -368,6 +373,17 @@ class DiscogsBudgetTests(TestCase):
         with patch('music.services.time', SimpleNamespace(time=lambda: 60 * 1002 + 5)):
             self.assertTrue(discogs_budget_left())
 
+    def test_a_job_with_a_lower_limit_waits_while_users_still_have_budget(self):
+        from music.services import wait_for_discogs_budget
+        sleeps = []
+        clock = SimpleNamespace(time=lambda: 60 * 1000, sleep=lambda s: (sleeps.append(s), cache.clear()))
+        with patch('music.services.time', clock):
+            for _ in range(39):
+                discogs_budget_left()
+            self.assertTrue(discogs_budget_left())
+            wait_for_discogs_budget(1, limit=40)
+            self.assertEqual(len(sleeps), 1)
+
 
 class SearchLocalAlbumsTests(TestCase):
     def setUp(self):
@@ -378,13 +394,15 @@ class SearchLocalAlbumsTests(TestCase):
     def search(self):
         return [(r['id'], r['title']) for r in APIClient().get('/api/music/search/', {'q': 'local band'}).json()['results']]
 
-    def test_local_albums_follow_discogs_results_without_duplicates(self):
-        with patch('music.views.request_discogs_search', return_value=[{'id': 222, 'title': 'Local Band - Both'}]):
+    def test_local_albums_answer_without_discogs(self):
+        with patch('music.views.request_discogs_search') as discogs:
             self.assertEqual(self.search(), [(222, 'Both'), (111, 'Ours Only')])
+        discogs.assert_not_called()
 
-    def test_discogs_failure_still_returns_local_albums_and_is_not_cached(self):
+    def test_discogs_failure_is_not_cached(self):
+        Album.objects.all().delete()
         with patch('music.views.request_discogs_search', return_value=None):
-            self.assertEqual(self.search(), [(222, 'Both'), (111, 'Ours Only')])
+            self.assertEqual(self.search(), [])
         with patch('music.views.request_discogs_search', return_value=[{'id': 333, 'title': 'Local Band - New'}]):
             self.assertEqual(self.search()[0], (333, 'New'))
 
@@ -394,7 +412,7 @@ class SearchAverageRatingTests(TestCase):
         cache.clear()
         self.enterContext(patch('music.views.request_discogs_search', return_value=[
             {'id': 123, 'title': 'Artist - Rated'}, {'id': 456, 'title': 'Artist - Unknown'}]))
-        self.album = Album.objects.create(title='Rated', artist='Artist', discogs_id='123')
+        self.album = Album.objects.create(title='Rated', artist='Someone', discogs_id='123')
         self.a = User.objects.create_user(username='a', password='pw')
         now = timezone.now()
         Review.objects.create(album=self.album, user=self.a, rating=4, created_at=now - timedelta(days=1))
@@ -510,7 +528,8 @@ class ReviewDetailTests(TestCase):
     def test_get_returns_the_feed_card_shape_for_any_review(self):
         author = User.objects.create_user(username='stranger', password='pw', name='Stranger')
         viewer = User.objects.create_user(username='viewer', password='pw')
-        album = Album.objects.create(title='Album', artist='Artist', discogs_id='123', year=2026, tracklist=[{'title': 'One'}])
+        album = Album.objects.create(title='Album', artist='Artist', discogs_id='123', year=2026)
+        Song.objects.create(album=album, position='1', title='One', sort_order=1)
         review = Review.objects.create(album=album, user=author, rating=8, headline='Head', body='Body')
         ReviewLike.objects.create(user=viewer, review=review)
 
@@ -523,7 +542,8 @@ class ReviewDetailTests(TestCase):
         self.assertEqual(
             (card['review']['id'], card['review']['rating'], card['review']['headline'], card['review']['likes_count'], card['review']['is_liked']),
             (review.id, 8, 'Head', 1, True))
-        self.assertEqual((card['album']['discogs_id'], card['album']['tracklist']), ('123', [{'title': 'One'}]))
+        self.assertEqual((card['album']['discogs_id'], card['album']['tracklist']),
+                         ('123', [{'position': '1', 'title': 'One', 'duration': '', 'artists': [], 'extraartists': []}]))
 
 
 class RepeatReviewStatsTests(TestCase):
@@ -669,8 +689,7 @@ class FeedTests(TestCase):
 
     def post(self, user, minutes, discogs_id=None):
         discogs_id = discogs_id or f'{user.username}-{minutes}'
-        album = Album.objects.create(title=f'T{discogs_id}', artist='A', discogs_id=discogs_id, year=2001,
-                                     tracklist=[{'position': '1', 'title': 'One', 'duration': '1:00'}])
+        album = Album.objects.create(title=f'T{discogs_id}', artist='A', discogs_id=discogs_id, year=2001)
         review = Review.objects.create(album=album, user=user, rating=7, headline='h', created_at=self.at(minutes))
         Activity.objects.create(user=user, activity_type='review_created', review=review, created_at=self.at(minutes))
         return review
@@ -749,6 +768,7 @@ class FeedTests(TestCase):
 
     def test_card_shape_and_latest_activity_per_viewer(self):
         review = self.post(self.friend, 1, discogs_id='42')
+        Song.objects.create(album=review.album, position='1', title='One', sort_order=1, duration_seconds=60)
         ReviewLike.objects.create(user=self.me, review=review)
         self.act(self.me, 'review_liked', review, 2)
         Comment.objects.create(user=self.stranger, review=review, content='c')
@@ -763,7 +783,7 @@ class FeedTests(TestCase):
             'author': {'username': 'friend', 'name': 'Friend', 'avatar': None, 'avatar_preset': None},
             'album': {
                 'discogs_id': '42', 'title': 'T42', 'artist': 'A', 'year': 2001, 'cover_url': None,
-                'tracklist': [{'position': '1', 'title': 'One', 'duration': '1:00'}],
+                'tracklist': [{'position': '1', 'title': 'One', 'duration': '1:00', 'artists': [], 'extraartists': []}],
             },
             'latest_activity': {
                 'type': 'review_liked',
@@ -786,7 +806,7 @@ class FeedTests(TestCase):
             Comment.objects.create(user=self.friend, review=review, content='c')
             self.act(self.friend, 'comment_created', review, minutes + 30)
         client = client_for(self.me)
-        with self.assertNumQueries(5):
+        with self.assertNumQueries(6):
             self.assertEqual(len(client.get(self.url).data['results']), 20)
 
 
@@ -957,23 +977,20 @@ class SongImportTests(TestCase):
 
 
 class FillSongsTests(TestCase):
-    """fill_songs is what the backfill migration runs for albums imported before songs existed."""
-
-    def test_fills_from_stored_tracklist_and_refill_keeps_ids(self):
-        album = Album.objects.create(title='Album', artist='Artist', discogs_id='123', tracklist=TRACKS)
-        fill_songs(Song, album)
+    def test_fills_from_tracklist_and_refill_keeps_ids(self):
+        album = Album.objects.create(title='Album', artist='Artist', discogs_id='123')
+        fill_songs(album, TRACKS)
         ids = list(album.songs.values_list('id', flat=True))
         self.assertEqual(list(album.songs.values_list('position', flat=True)), ['A1', '2', 'B1', 'B2'])
 
-        album.tracklist = [{**TRACKS[0], 'title': 'Airbag (Remastered)'}, *TRACKS[1:]]
-        fill_songs(Song, album)
+        fill_songs(album, [{**TRACKS[0], 'title': 'Airbag (Remastered)'}, *TRACKS[1:]])
         self.assertEqual(list(album.songs.values_list('id', flat=True)), ids)
         self.assertEqual(album.songs.first().title, 'Airbag (Remastered)')
 
 
 class AlbumSongsTests(TestCase):
     def test_album_page_lists_songs_in_album_order(self):
-        album = Album.objects.create(title='Album', artist='Artist', discogs_id='123', tracklist=TRACKS)
+        album = Album.objects.create(title='Album', artist='Artist', discogs_id='123')
         b1 = Song.objects.create(album=album, position='B1', title='Second', sort_order=2, duration_seconds=252)
         a1 = Song.objects.create(album=album, position='A1', title='First', sort_order=1)
         data = APIClient().get('/api/music/albums/123/').data['album']
@@ -981,7 +998,16 @@ class AlbumSongsTests(TestCase):
             {'id': a1.id, 'position': 'A1', 'title': 'First', 'duration_seconds': None},
             {'id': b1.id, 'position': 'B1', 'title': 'Second', 'duration_seconds': 252},
         ])
-        self.assertEqual(data['tracklist'], TRACKS)
+        self.assertEqual(data['tracklist'], [
+            {'position': 'A1', 'title': 'First', 'duration': '', 'artists': [], 'extraartists': []},
+            {'position': 'B1', 'title': 'Second', 'duration': '4:12', 'artists': [], 'extraartists': []},
+        ])
+
+    def test_tracklist_keeps_the_discogs_shape_after_import(self):
+        with patch.object(ExternalMusicService, 'get_album_details', return_value={**DISCOGS_ALBUM, 'tracklist': TRACKS}):
+            data = APIClient().get('/api/music/albums/777/').data['album']
+        self.assertEqual(data['tracklist'], [
+            TRACKS[0], {**TRACKS[1], 'position': '2'}, TRACKS[2], {**TRACKS[3], 'duration': ''}])
 
 
 class FavoriteSongTests(TestCase):
@@ -1116,77 +1142,88 @@ class CrateTests(TestCase):
         self.assertEqual(APIClient().get('/api/music/crate/').status_code, 401)
 
 
-SLOT_OF_ID = {}
-
-ALT_STYLE_NAMES = {'Indie Rock', 'Alternative Rock', 'Post-Punk', 'Shoegaze', 'Dream Pop', 'Lo-Fi', 'Emo', 'Experimental'}
-
-
-def fake_discogs_search(endpoint, params):
-    tag = params.get('genre') or params.get('style')
-    if tag == 'Hip Hop' and params['year'] in ('1960-1969', '1970-1979'):
-        return {'pagination': {'pages': 0}, 'results': []}
-    slot = 'alt' if tag in ALT_STYLE_NAMES else tag
-    base = abs(hash((slot, params['year'], params['page']))) % 10**8 * 100
-    SLOT_OF_ID.update({str(base + n): (slot, params['year']) for n in range(50)})
-    return {'pagination': {'pages': 10}, 'results': [
-        {'id': base + n, 'cover_image': 'https://example.com/c.jpg', 'genre': [slot], 'year': params['year'][:4]}
-        for n in range(50)]}
+SLOTS = {'Rock': {'genres': ['Rock']}, 'Hip Hop': {'genres': ['Hip Hop']}, 'Electronic': {'genres': ['Electronic']},
+         'Pop': {'genres': ['Pop']}, 'Funk / Soul': {'genres': ['Funk / Soul']}, 'Jazz': {'genres': ['Jazz']},
+         'Folk, World, & Country': {'genres': ['Folk, World, & Country']}, 'alt': {'genres': [], 'styles': ['Shoegaze']}}
 
 
-def fake_import(discogs_id):
-    slot, years = SLOT_OF_ID[discogs_id]
-    return Album.objects.create(discogs_id=discogs_id, title=discogs_id, artist='X', year=int(years[:4]),
-                                discogs_genres=[slot], cover_url='https://example.com/c.jpg')
+def fill_warehouse(per_decade=6):
+    """Albums for every slot and decade, but no Hip Hop before 1980; ids encode the slot."""
+    rows = []
+    for n, (slot, tags) in enumerate(SLOTS.items()):
+        for decade in range(1960, 2030, 10):
+            if slot == 'Hip Hop' and decade < 1980:
+                continue
+            rows += [{'id': n * 10**6 + decade * 100 + i, 'title': f'{slot} {decade} {i}', 'artist_name': 'X',
+                      'year': decade + i, 'styles': [], **tags, 'cover_url': 'https://example.com/c.jpg'}
+                     for i in range(per_decade)]
+    upsert_albums(rows)
+    WarehouseAlbum.objects.create(id=99, year=1990, genres=['Rock'], cover_url='https://example.com/c.jpg')
+    WarehouseAlbum.objects.create(id=98, title='No cover', year=1990, genres=['Rock'], styles=[])
 
 
-@patch('music.management.commands.fill_crate_pool.import_album_from_discogs', side_effect=fake_import)
-@patch.object(ExternalMusicService, '_make_request', side_effect=fake_discogs_search)
+def slot_of(album):
+    return list(SLOTS)[int(album.discogs_id) // 10**6]
+
+
+@patch('requests.get', side_effect=AssertionError('Discogs called'))
 class FillCratePoolTests(TestCase):
+    def setUp(self):
+        fill_warehouse()
+
     def fill(self, target):
         call_command('fill_crate_pool', target=target, stdout=StringIO())
 
-    def test_fills_to_target_by_genre_share_despite_empty_decades(self, search, _):
+    def test_fill_leaves_users_part_of_the_discogs_budget(self, _):
+        with patch('music.management.commands.fill_crate_pool.wait_for_discogs_budget') as wait:
+            self.fill(5)
+        self.assertTrue(wait.call_args_list)
+        self.assertEqual({c.kwargs.get('limit') for c in wait.call_args_list}, {40})
+
+    def test_fills_to_target_by_genre_share_from_the_warehouse_despite_empty_decades(self, _):
         out = StringIO()
         call_command('fill_crate_pool', target=80, stdout=out)
         pool = Album.objects.filter(in_crate_pool=True)
-        by_slot = {slot: sum(a.discogs_genres == [slot] for a in pool) for slot in
-                   ['Rock', 'alt', 'Hip Hop', 'Electronic', 'Pop', 'Funk / Soul', 'Jazz', 'Folk, World, & Country']}
-        self.assertEqual(list(by_slot.values()), [10] * 8)
+        self.assertEqual(Counter(slot_of(a) for a in pool), {slot: 10 for slot in SLOTS})
         self.assertIn('hiphop 10/10', out.getvalue())
         self.assertFalse(pool.filter(discogs_genres=['Hip Hop'], year__lt=1980).exists())
+        self.assertFalse(pool.filter(discogs_id__in=['98', '99']).exists())
 
-    def test_rerun_at_target_makes_no_discogs_calls(self, search, imports):
+    @patch('music.management.commands.fill_crate_pool.import_album_from_discogs', side_effect=import_album_from_discogs)
+    def test_rerun_at_target_imports_nothing(self, imports, _):
         self.fill(100)
-        calls = (search.call_count, imports.call_count)
+        calls = imports.call_count
         self.fill(100)
-        self.assertEqual((search.call_count, imports.call_count), calls)
+        self.assertEqual(imports.call_count, calls)
         self.assertEqual(Album.objects.filter(in_crate_pool=True).count(), 100)
 
-    def test_existing_album_joins_pool_without_import(self, search, imports):
-        search.side_effect = lambda endpoint, params: {
-            'pagination': {'pages': 1}, 'results': [{'id': 555, 'cover_image': 'https://example.com/c.jpg'}]}
+    @patch('music.management.commands.fill_crate_pool.import_album_from_discogs')
+    def test_existing_album_joins_pool_without_import(self, imports, _):
+        WarehouseAlbum.objects.all().delete()
+        upsert_albums([{'id': 555, 'title': 'Known', 'year': 2001, 'genres': ['Rock'], 'cover_url': 'https://example.com/c.jpg'}])
         Album.objects.create(discogs_id='555', title='Known', artist='X', cover_url='https://example.com/c.jpg')
         self.fill(1)
         self.assertTrue(Album.objects.get(discogs_id='555').in_crate_pool)
-        self.assertEqual(imports.call_count, 0)
+        imports.assert_not_called()
 
-    def test_resume_after_crash_keeps_genre_shares(self, search, imports):
+    @patch('music.management.commands.fill_crate_pool.import_album_from_discogs')
+    def test_resume_after_crash_keeps_genre_shares(self, imports, _):
         calls = {'n': 0}
 
         def crash_at_130(discogs_id):
             calls['n'] += 1
             if calls['n'] > 130:
                 raise RuntimeError('crash')
-            return fake_import(discogs_id)
+            return import_album_from_discogs(discogs_id)
 
         with patch('music.management.commands.fill_crate_pool.ROUND_SIZE', 16):
             imports.side_effect = crash_at_130
             with self.assertRaises(RuntimeError):
                 self.fill(200)
-            imports.side_effect = fake_import
+            imports.side_effect = import_album_from_discogs
             self.fill(200)
         pool = Album.objects.filter(in_crate_pool=True)
-        rock = sum(a.discogs_genres == ['Rock'] for a in pool)
+        rock = sum(slot_of(a) == 'Rock' for a in pool)
         self.assertEqual(pool.count(), 200)
         self.assertLessEqual(abs(rock - 25), 4)
 
@@ -1266,7 +1303,8 @@ class ArtistPageTests(TestCase):
         self.assertEqual(data['albums'][0], {
             'discogs_id': '1', 'title': 'Psychodrama', 'year': 2000, 'cover_url': 'https://example.com/1.jpg',
             'review_count': 0, 'average_rating': None})
-        self.assertEqual(data['artist'], {'discogs_id': '468108', 'name': 'Dave', 'image_url': None, 'genre': 'Indie Rock'})
+        self.assertEqual(data['artist'], {'discogs_id': '468108', 'name': 'Dave', 'image_url': None, 'genre': 'Indie Rock',
+                                          'discogs_url': 'https://www.discogs.com/artist/468108'})
 
     def test_top_reviews_are_the_three_most_liked_with_text(self):
         album = self.save_album('1')
@@ -1322,49 +1360,6 @@ class ArtistPageTests(TestCase):
         self.assertEqual(self.page().data['follower_count'], 0)
 
 
-class ArtistSearchTests(TestCase):
-    def setUp(self):
-        cache.clear()
-
-    def search(self, hits, q='dave', client=None):
-        with patch('music.views.request_discogs_search', return_value=hits) as discogs:
-            response = (client or APIClient()).get('/api/music/artists/search/', {'q': q})
-        self.calls = discogs.call_count
-        return response
-
-    def hit(self, id, title, image='https://example.com/x.jpg'):
-        return {'id': id, 'title': title, 'cover_image': image}
-
-    def names(self, *args, **kwargs):
-        return [(a['discogs_id'], a['name']) for a in self.search(*args, **kwargs).data['results']]
-
-    def test_keeps_photos_and_exact_names_then_adds_saved_artists(self):
-        Artist.objects.create(discogs_id='1', name='Dave Grohl')
-        Artist.objects.create(discogs_id='9', name='Dave Local')
-        spacer = 'https://st.discogs.com/images/spacer.gif'
-        hits = [self.hit(1, 'Dave Grohl'), self.hit(2, 'Dave (13)', spacer), self.hit(3, 'Dave Nobody', spacer), self.hit(194, 'Various')]
-        self.assertEqual(self.names(hits), [('1', 'Dave Grohl'), ('2', 'Dave'), ('9', 'Dave Local')])
-        self.assertEqual(Artist.objects.count(), 2)
-
-    def test_second_search_uses_the_cache_and_failure_is_not_cached(self):
-        self.assertEqual(self.names(None), [])
-        self.assertEqual(self.names([self.hit(1, 'Dave Grohl')]), [('1', 'Dave Grohl')])
-        self.assertEqual((self.names(None, q=' DAVE '), self.calls), ([('1', 'Dave Grohl')], 0))
-
-    def test_bad_queries_are_rejected(self):
-        for q in ('', ' ', 'a' * 101):
-            self.assertEqual(self.search([], q=q).status_code, 400)
-
-    def test_album_searches_do_not_use_up_the_artist_search_allowance(self):
-        client = APIClient()
-        with patch('music.views.request_discogs_search', return_value=[]):
-            for _ in range(31):
-                last = client.get('/api/music/search/', {'q': 'dave'})
-        self.assertEqual(last.status_code, 429)
-        codes = [self.search([], client=client).status_code for _ in range(31)]
-        self.assertEqual(codes[-2:], [200, 429])
-
-
 class ArtistLinkTests(TestCase):
     def respond(self, endpoint, params=None):
         records = {
@@ -1396,3 +1391,278 @@ class ArtistLinkTests(TestCase):
             self.assertEqual(dict(Album.objects.values_list('discogs_id', 'artist_rel__discogs_id')),
                              {'1': '468108', '2': None, '3': '203017'})
         self.assertEqual(Artist.objects.get(discogs_id='468108').discogs_name, 'Dave (13)')
+
+    def test_repair_leaves_users_part_of_the_discogs_budget(self):
+        Album.objects.create(discogs_id='1', title='1', artist='Dave')
+        with patch('music.management.commands.repair_artist_links.wait_for_discogs_budget') as wait:
+            call_command('repair_artist_links', stdout=StringIO())
+        self.assertTrue(wait.call_args_list)
+        self.assertEqual({c.kwargs.get('limit') for c in wait.call_args_list}, {40})
+
+    def test_repair_reads_the_credit_from_the_warehouse(self):
+        upsert_albums([{'id': 11, 'title': 'Psychodrama', 'artist_id': 468108, 'artist_name': 'Dave'}])
+        upsert_artists([{'id': 468108, 'name': 'Dave (13)', 'image_checked_at': timezone.now()}])
+        wrong = Artist.objects.create(discogs_id='203017', name='Dave Grohl')
+        Album.objects.create(discogs_id='11', title='Psychodrama', artist='Dave', artist_rel=wrong)
+        with patch.object(ExternalMusicService, '_make_request') as request:
+            call_command('repair_artist_links', stdout=StringIO())
+        request.assert_not_called()
+        artist = Album.objects.get().artist_rel
+        self.assertEqual((artist.discogs_id, artist.name, artist.discogs_name), ('468108', 'Dave', 'Dave (13)'))
+
+
+def master_response(images=()):
+    return SimpleNamespace(ok=True, raise_for_status=lambda: None, json=lambda: {'images': list(images)})
+
+
+class WarehouseAlbumTests(TestCase):
+    def setUp(self):
+        cache.clear()
+        self.now = timezone.now()
+
+    def loveless(self, **fields):
+        upsert_albums([{
+            'id': 33013, 'title': 'Loveless', 'year': 1991, 'artist_id': 1, 'artist_name': 'My Bloody Valentine',
+            'main_release_id': 5, 'genres': ['Rock'], 'styles': ['Shoegaze'], 'label': 'Creation Records',
+            'credits': [{'name': 'Kevin Shields', 'role': 'Producer', 'id': 3}],
+            'cover_url': 'https://example.com/loveless.jpg', 'cover_checked_at': self.now, **fields}])
+        upsert_songs({33013: [
+            {'position': 'A1', 'title': 'Only Shallow', 'sort_order': 1, 'duration_seconds': 257,
+             'artists': [{'name': 'My Bloody Valentine'}], 'credits': [{'name': 'Kevin Shields', 'role': 'Written-By'}]},
+            {'position': 'A2', 'title': 'Loomer', 'sort_order': 2, 'duration_seconds': None, 'artists': [], 'credits': []},
+        ]})
+
+    def page(self, discogs_id='33013'):
+        return APIClient().get(f'/api/music/albums/{discogs_id}/').data['album']
+
+    def test_warehouse_album_is_copied_in_without_calling_discogs(self):
+        self.loveless()
+        upsert_artists([{'id': 1, 'name': 'My Bloody Valentine', 'image_url': 'https://example.com/mbv.jpg',
+                         'image_checked_at': self.now}])
+        with patch('requests.get') as get:
+            album = self.page()
+        get.assert_not_called()
+        self.assertEqual(
+            {k: album[k] for k in ('title', 'artist', 'year', 'label', 'cover_url', 'artist_photo_url',
+                                   'discogs_genres', 'discogs_styles', 'credits', 'discogs_url')},
+            {'title': 'Loveless', 'artist': 'My Bloody Valentine', 'year': 1991, 'label': 'Creation Records',
+             'cover_url': 'https://example.com/loveless.jpg', 'artist_photo_url': 'https://example.com/mbv.jpg',
+             'discogs_genres': ['Rock'], 'discogs_styles': ['Shoegaze'],
+             'credits': [{'name': 'Kevin Shields', 'role': 'Producer', 'id': 3}],
+             'discogs_url': 'https://www.discogs.com/master/33013'})
+        self.assertEqual((album['artist_rel']['name'], album['artist_rel']['discogs_url']),
+                         ('My Bloody Valentine', 'https://www.discogs.com/artist/1'))
+        self.assertEqual(album['tracklist'], [
+            {'position': 'A1', 'title': 'Only Shallow', 'duration': '4:17', 'artists': [{'name': 'My Bloody Valentine'}],
+             'extraartists': [{'name': 'Kevin Shields', 'role': 'Written-By'}]},
+            {'position': 'A2', 'title': 'Loomer', 'duration': '', 'artists': [], 'extraartists': []}])
+        self.assertEqual([s['title'] for s in album['songs']], ['Only Shallow', 'Loomer'])
+
+    def test_warehouse_album_without_an_artist_still_imports(self):
+        self.loveless(artist_id=None, artist_name=None)
+        with patch('requests.get') as get:
+            self.assertEqual(self.page()['artist'], '')
+        get.assert_not_called()
+
+    def test_half_loaded_album_is_fetched_from_discogs(self):
+        upsert_albums([{'id': 777, 'main_release_id': 5, 'format': 'LP', 'label': 'Parlophone'}])
+        with patch.object(ExternalMusicService, 'get_album_details', return_value=DISCOGS_ALBUM) as details:
+            self.assertEqual(self.page('777')['title'], 'OK Computer')
+        details.assert_called_once_with('777')
+
+    def test_discogs_result_is_saved_to_the_warehouse_for_the_next_lookup(self):
+        records = {
+            'masters/777': {'main_release': 9},
+            'releases/9': {
+                'title': 'OK Computer', 'year': 1997, 'artists': [{'id': 42, 'name': 'Radiohead'}],
+                'genres': ['Rock'], 'styles': ['Alternative Rock'], 'labels': [{'name': 'Parlophone'}],
+                'tracklist': [{'position': '1', 'title': 'Airbag', 'duration': '4:44'}],
+                'extraartists': [{'name': 'Nigel Godrich', 'role': 'Producer', 'id': 7}],
+                'images': [{'type': 'primary', 'uri': 'https://example.com/ok.jpg'}],
+                'formats': [{'name': 'Vinyl', 'descriptions': ['LP', 'Album']}]},
+            'artists/42': {'name': 'Radiohead', 'profile': 'Band', 'images': [{'type': 'primary', 'uri': 'https://example.com/rh.jpg'}]},
+        }
+        with patch.object(ExternalMusicService, '_make_request', side_effect=lambda endpoint, params=None: records[endpoint]):
+            first = self.page('777')
+        Album.objects.all().delete()
+        Artist.objects.all().delete()
+        with patch('requests.get') as get:
+            again = self.page('777')
+        get.assert_not_called()
+        for key in ('title', 'artist', 'year', 'label', 'cover_url', 'artist_photo_url', 'discogs_genres',
+                    'discogs_styles', 'credits', 'tracklist'):
+            self.assertEqual(again[key], first[key], key)
+        self.assertEqual((again['cover_url'], again['artist_rel']['profile']), ('https://example.com/ok.jpg', 'Band'))
+        self.assertEqual(WarehouseAlbum.objects.values_list('main_release_id', 'format').get(id=777), (9, 'Album'))
+
+    def test_single_from_discogs_is_not_saved_to_the_warehouse(self):
+        records = {
+            'masters/778': {'main_release': 10},
+            'releases/10': {'title': 'Creep', 'year': 1992, 'artists': [{'id': 42, 'name': 'Radiohead'}],
+                            'formats': [{'name': 'CD', 'descriptions': ['Single']}]},
+            'artists/42': {'name': 'Radiohead'},
+        }
+        with patch.object(ExternalMusicService, '_make_request', side_effect=lambda endpoint, params=None: records[endpoint]):
+            self.assertEqual(self.page('778')['title'], 'Creep')
+        self.assertFalse(WarehouseAlbum.objects.filter(id=778).exists())
+
+    def test_album_found_only_as_a_release_is_not_saved_to_the_warehouse(self):
+        def respond(endpoint, params=None):
+            if endpoint.startswith('masters/'):
+                raise discogs_error(404)
+            return {'title': 'Legendary Love', 'artists': [{'name': 'Snoh Aalegra'}]}
+        with patch.object(ExternalMusicService, '_make_request', side_effect=respond):
+            self.assertEqual(self.page('39018578')['title'], 'Legendary Love')
+        self.assertFalse(WarehouseAlbum.objects.exists())
+
+    def test_unchecked_cover_is_fetched_on_view_and_saved(self):
+        self.loveless(artist_id=None, cover_url=None, cover_checked_at=None)
+        cover = master_response([{'type': 'secondary', 'uri': 'https://example.com/back.jpg'},
+                                 {'type': 'primary', 'uri': 'https://example.com/front.jpg'}])
+        with patch('requests.get', return_value=cover) as get:
+            self.assertEqual(self.page()['cover_url'], 'https://example.com/front.jpg')
+        self.assertIn('masters/33013', get.call_args.args[0])
+        Album.objects.all().delete()
+        with patch('requests.get') as get:
+            self.assertEqual(self.page()['cover_url'], 'https://example.com/front.jpg')
+        get.assert_not_called()
+
+    def test_cover_stays_empty_when_budget_is_spent(self):
+        self.loveless(artist_id=None, cover_url=None, cover_checked_at=None)
+        for _ in range(DISCOGS_CALLS_PER_MINUTE):
+            discogs_budget_left()
+        with patch('requests.get') as get:
+            self.assertFalse(self.page()['cover_url'])
+        get.assert_not_called()
+
+    def test_a_cover_response_that_is_not_json_leaves_the_cover_empty(self):
+        self.loveless(artist_id=None, cover_url=None, cover_checked_at=None)
+        html = SimpleNamespace(ok=True, raise_for_status=lambda: None,
+                               json=Mock(side_effect=requests.exceptions.JSONDecodeError('Expecting value', '<html>', 0)))
+        with patch('requests.get', return_value=html):
+            self.assertFalse(self.page()['cover_url'])
+
+    def test_cover_the_monthly_search_missed_is_fetched_on_first_open(self):
+        self.loveless(artist_id=None, cover_url=None, cover_checked_at=self.now)
+        cover = master_response([{'type': 'primary', 'uri': 'https://example.com/front.jpg'}])
+        with patch('requests.get', return_value=cover):
+            self.assertEqual(self.page()['cover_url'], 'https://example.com/front.jpg')
+
+
+class WarehouseArtistTests(TestCase):
+    def setUp(self):
+        cache.clear()
+        self.now = timezone.now()
+        upsert_albums([
+            {'id': 1, 'title': 'Psychodrama', 'year': 2019, 'artist_id': 468108, 'artist_name': 'Dave',
+             'genres': ['Hip Hop'], 'styles': ['Grime'], 'cover_url': 'https://example.com/p.jpg'},
+            {'id': 2, 'title': 'We\'re All Alone', 'year': 2021, 'artist_id': 468108, 'artist_name': 'Dave',
+             'genres': ['Hip Hop'], 'styles': ['Grime', 'UK Drill'], 'cover_url': None},
+            {'id': 3, 'title': 'Time Out', 'year': 1959, 'artist_id': 5, 'artist_name': 'Dave Brubeck',
+             'genres': ['Jazz'], 'styles': [], 'cover_url': None},
+        ])
+        upsert_albums([{'id': 4, 'artist_id': 468108, 'format': 'LP'}])
+
+    def page(self):
+        with patch('music.views.request_discogs_search', return_value=[]) as self.discogs:
+            return APIClient().get('/api/music/artists/468108/').data
+
+    def test_artist_page_comes_from_the_warehouse(self):
+        upsert_artists([{'id': 468108, 'name': 'Dave (13)', 'image_url': 'https://example.com/dave.jpg',
+                         'image_checked_at': self.now, 'members': []}])
+        with patch('requests.get') as get:
+            data = self.page()
+        get.assert_not_called()
+        self.discogs.assert_not_called()
+        self.assertEqual(data['artist'], {'discogs_id': '468108', 'name': 'Dave', 'image_url': 'https://example.com/dave.jpg',
+                                          'genre': 'Grime', 'discogs_url': 'https://www.discogs.com/artist/468108'})
+        self.assertEqual([(a['title'], a['cover_url']) for a in data['albums']],
+                         [("We're All Alone", None), ('Psychodrama', 'https://example.com/p.jpg')])
+        self.assertEqual(Artist.objects.get().discogs_name, 'Dave (13)')
+
+    def test_warehouse_artist_without_a_photo_makes_no_discogs_call(self):
+        upsert_artists([{'id': 468108, 'name': 'Dave (13)'}])
+        with patch('requests.get') as get:
+            artist = self.page()['artist']
+        get.assert_not_called()
+        self.assertEqual((artist['name'], artist['image_url']), ('Dave', None))
+
+    def test_discography_asks_discogs_only_when_the_warehouse_has_none(self):
+        WarehouseAlbum.objects.filter(artist_id=468108, title__isnull=False).delete()
+        Artist.objects.create(discogs_id='468108', name='Dave', discogs_name='Dave (13)')
+        self.page()
+        self.discogs.assert_called_once()
+
+
+class WarehouseSearchTests(TestCase):
+    def setUp(self):
+        cache.clear()
+        upsert_albums([
+            {'id': 33013, 'title': 'Loveless', 'year': 1991, 'artist_id': 1, 'artist_name': 'My Bloody Valentine',
+             'genres': ['Rock'], 'styles': ['Shoegaze'], 'cover_url': 'https://example.com/loveless.jpg'},
+        ])
+        for row in ({'id': 33014, 'title': "Isn't Anything", 'year': 1988, 'artist_id': 1, 'artist_name': 'My Bloody Valentine'},
+                    {'id': 40, 'title': 'Tribute to My Bloody Valentine', 'artist_id': 2, 'artist_name': 'Various'},
+                    {'id': 41, 'title': 'Björk', 'artist_id': 3, 'artist_name': 'Somebody'},
+                    {'id': 42, 'artist_id': 1, 'format': 'LP'}):
+            upsert_albums([row])
+        upsert_artists([{'id': 1, 'name': 'My Bloody Valentine', 'image_url': None}, {'id': 2, 'name': 'Various', 'image_url': None},
+                        {'id': 3, 'name': 'Dave (13)', 'image_url': 'https://example.com/dave.jpg'}])
+
+    def search(self, q, hits=(), **params):
+        with patch('music.views.request_discogs_search', return_value=list(hits)) as self.discogs:
+            return APIClient().get('/api/music/search/', {'q': q, **params}).json()
+
+    def test_app_albums_come_first_then_warehouse_matches_without_discogs(self):
+        Album.objects.create(title='Loveless', artist='My Bloody Valentine', discogs_id='33013',
+                             cover_url='https://example.com/app.jpg')
+        data = self.search('My Bloody  Valentine')
+        self.discogs.assert_not_called()
+        ids = [r['id'] for r in data['results']]
+        self.assertEqual((ids[0], sorted(ids[1:])), (33013, [40, 33014]))
+        self.assertEqual(data['results'][0]['cover_image'], 'https://example.com/app.jpg')
+        self.assertEqual(next(r for r in data['results'] if r['id'] == 33014), {
+            'id': 33014, 'title': "Isn't Anything", 'artist': 'My Bloody Valentine', 'year': 1988, 'genre': [],
+            'style': [], 'cover_image': '', 'artist_photo_url': None, 'thumb': '', 'average_rating': None})
+        self.assertFalse(data['cached'])
+
+    def test_warehouse_match_ignores_case_and_accents(self):
+        self.assertEqual([r['id'] for r in self.search('BJORK')['results']], [41])
+
+    def test_artist_search_matches_only_the_warehouse_artist(self):
+        ids = [r['id'] for r in self.search('my bloody valentine', type='artist')['results']]
+        self.assertEqual(sorted(ids), [33013, 33014])
+
+    def test_artist_search_lists_the_closest_artists_albums_first_newest_first(self):
+        names = ['John Coltrane'] + [f'John Coltrane Tribute {n}' for n in range(30)]
+        upsert_artists([{'id': 100 + i, 'name': name} for i, name in enumerate(names)])
+        for i in range(len(names)):
+            upsert_albums([{'id': 1000 + i, 'title': f'Album {i}', 'year': 2000, 'artist_id': 100 + i, 'artist_name': names[i]}])
+        upsert_albums([{'id': 999, 'title': 'Giant Steps', 'year': 1960, 'artist_id': 100, 'artist_name': 'John Coltrane'}])
+        ids = [r['id'] for r in self.search('john coltrane', type='artist')['results']]
+        self.assertEqual(ids[:2], [1000, 999])
+        self.assertEqual(len(ids), 6)
+
+    def test_short_or_unmatched_queries_go_to_discogs(self):
+        for q in ('my', 'zzzz'):
+            data = self.search(q, [{'id': 9, 'title': 'Artist - From Discogs'}])
+            self.discogs.assert_called_once()
+            self.assertEqual([r['title'] for r in data['results']], ['From Discogs'])
+
+
+class DropTracklistMigrationTests(TransactionTestCase):
+    before = [('music', '0029_artist_follow_and_discogs_name')]
+
+    def test_songs_missing_from_the_stored_tracklist_are_created_before_the_column_goes(self):
+        executor = MigrationExecutor(connection)
+        executor.migrate(self.before)
+        old = executor.loader.project_state(self.before).apps
+        album = old.get_model('music', 'Album').objects.create(title='A', artist='B', discogs_id='1', tracklist=TRACKS)
+        old.get_model('music', 'Song').objects.create(album_id=album.pk, position='A1', title='Kept', sort_order=1)
+
+        executor = MigrationExecutor(connection)
+        executor.migrate(executor.loader.graph.leaf_nodes('music'))
+
+        songs = Song.objects.filter(album__discogs_id='1').order_by('sort_order')
+        self.assertEqual([(s.position, s.title, s.sort_order, s.duration_seconds) for s in songs],
+                         [('A1', 'Kept', 1, None), ('2', 'Untitled', 2, None), ('B1', 'Long One', 3, 3723), ('B2', 'Odd', 4, None)])

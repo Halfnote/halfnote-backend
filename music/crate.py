@@ -7,7 +7,7 @@ CRATE_SIZE = 50
 
 ALT_STYLES = ['Indie Rock', 'Alternative Rock', 'Post-Punk', 'Shoegaze', 'Dream Pop', 'Lo-Fi', 'Emo', 'Experimental']
 
-# Each slot's share of the pool, and the Discogs search filters that fill it.
+# Each slot's share of the pool, and the genre or style filters that fill it.
 GENRE_SHARES = {
     'rock': (0.125, [{'genre': 'Rock'}]),
     'alt': (0.125, [{'style': style} for style in ALT_STYLES]),
