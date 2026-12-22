@@ -1,0 +1,180 @@
+import gzip
+import io
+from datetime import date, datetime, timezone
+from math import ceil
+from pathlib import Path
+from unittest import mock
+
+from django.db.models.functions import Now
+from django.test import SimpleTestCase, TestCase
+
+import xml.etree.ElementTree as ET
+
+from warehouse import covers, dump, store, sync
+from warehouse.models import Album, Song, SyncRun
+
+FIXTURES = Path(__file__).parent / 'fixtures'
+DEC = date(2026, 12, 1)
+OLD = datetime(2000, 1, 1, tzinfo=timezone.utc)
+KEPT = {169944, 267770, 324986, 15165, 55259, 1160774}
+COVER = 'https://i.discogs.com/cover.jpg'
+
+RELEASE = {'id': 33013, 'main_release_id': 1, 'format': 'LP', 'label': 'Creation', 'credits': []}
+MASTER = {'id': 33013, 'title': 'Loveless', 'year': 1991, 'artist_id': 7, 'artist_name': 'My Bloody Valentine',
+          'genres': ['Rock'], 'styles': ['Shoegaze']}
+
+
+def song(position, title):
+    return {'position': position, 'title': title, 'sort_order': 0, 'duration_seconds': None,
+            'artists': [], 'credits': []}
+
+
+class StoreTests(TestCase):
+    def test_only_changed_rows_bump_updated_at(self):
+        store.upsert_albums([{**RELEASE, **MASTER}])
+        Album.objects.update(updated_at=OLD)
+        store.upsert_albums([{**RELEASE, **MASTER}])
+        self.assertEqual(Album.objects.get().updated_at, OLD)
+        store.upsert_albums([{**MASTER, 'year': 1992}])
+        self.assertGreater(Album.objects.get().updated_at, OLD)
+
+    def test_resync_keeps_cover_and_the_other_pass_fields(self):
+        store.upsert_albums([RELEASE])
+        store.upsert_albums([MASTER])
+        Album.objects.update(cover_url=COVER, cover_checked_at=Now())
+        store.upsert_albums([{**RELEASE, 'label': 'Sire'}])
+        row = Album.objects.get()
+        self.assertEqual((row.label, row.title, row.cover_url), ('Sire', 'Loveless', COVER))
+        self.assertEqual(row.search_text, 'loveless my bloody valentine')
+
+    def test_stale_song_positions_are_deleted(self):
+        store.upsert_songs({1: [song('A1', 'Only Shallow'), song('A2', 'Loomer')], 2: [song('A1', 'Other')]})
+        store.upsert_songs({1: [song('A1', 'Only Shallow')]})
+        self.assertEqual(list(Song.objects.order_by('album_id').values_list('album_id', 'position')),
+                         [(1, 'A1'), (2, 'A1')])
+
+
+def fake_fetch(month):
+    def fetch(name):
+        if f'{month:%Y%m%d}' not in name:
+            return None
+        if name.endswith('CHECKSUM.txt'):
+            return io.BytesIO(b'')
+        return io.BytesIO(gzip.compress((FIXTURES / name.split('_')[2].removesuffix('.gz')).read_bytes()))
+    return mock.Mock(side_effect=fetch)
+
+
+def run(month=DEC):
+    with mock.patch('warehouse.sync.fetch', fake_fetch(month)), mock.patch('warehouse.covers.run') as fill_covers:
+        sync.run(month)
+    return fill_covers
+
+
+class SyncTests(TestCase):
+    def test_keeps_main_album_lp_ep_releases_with_master_fields(self):
+        run()
+        self.assertEqual(set(Album.objects.values_list('id', flat=True)), KEPT)
+        row = Album.objects.get(id=169944)
+        self.assertEqual((row.title, row.format, row.search_text), ('Flowerhead', 'Album', 'flowerhead datacide'))
+
+    def test_finished_month_does_nothing(self):
+        run()
+        fetch = fake_fetch(DEC)
+        with mock.patch('warehouse.sync.fetch', fetch), mock.patch('warehouse.covers.run') as fill_covers:
+            sync.run(DEC)
+        fetch.assert_not_called()
+        fill_covers.assert_not_called()
+
+    def test_interrupted_run_resumes_after_last_finished_batch(self):
+        real, calls = store.upsert_songs, []
+
+        def crash_on_second_batch(rows):
+            calls.append(rows)
+            if len(calls) == 2:
+                raise RuntimeError('killed')
+            real(rows)
+
+        with mock.patch('warehouse.sync.BATCH', 2), \
+                mock.patch('warehouse.store.upsert_songs', side_effect=crash_on_second_batch), \
+                self.assertRaises(RuntimeError):
+            run()
+        self.assertEqual(set(Album.objects.values_list('id', flat=True)), {169944, 267770})
+
+        with mock.patch('warehouse.sync.BATCH', 2), \
+                mock.patch('warehouse.store.upsert_albums', wraps=store.upsert_albums) as albums:
+            run()
+        written = [r['id'] for c in albums.call_args_list for r in c.args[0] if 'main_release_id' in r]
+        self.assertEqual(sorted(written), sorted(KEPT - {169944, 267770}))
+        self.assertIsNotNone(SyncRun.objects.get().finished_at)
+
+
+class DumpTests(SimpleTestCase):
+    def test_artist_keeps_the_discogs_name_suffix(self):
+        el = ET.fromstring('<artist><id>468108</id><name>Dave (13)</name></artist>')
+        self.assertEqual(dump.artist(el)['name'], 'Dave (13)')
+
+
+class FetchTests(SimpleTestCase):
+    def fetch(self, *responses):
+        with mock.patch('warehouse.sync.requests.get', side_effect=[
+            mock.Mock(status_code=status, headers={'Retry-After': '5000'}) for status in responses
+        ]), mock.patch('warehouse.sync.time.sleep') as sleep:
+            return sync.fetch('discogs_20261201_CHECKSUM.txt'), sleep
+
+    def test_rate_limit_waits_up_to_15_minutes_and_retries_once(self):
+        stream, sleep = self.fetch(429, 200)
+        self.assertIsNotNone(stream)
+        sleep.assert_called_once_with(900)
+        self.assertIsNone(self.fetch(429, 429)[0])
+
+
+def response(body):
+    return mock.Mock(status_code=200, raise_for_status=lambda: None, json=lambda: body)
+
+
+class CoverTests(TestCase):
+    def setUp(self):
+        self.masters, self.requests, self.elsewhere = [], [], 0
+        patch_wait = mock.patch('warehouse.covers.wait_for_discogs_budget')
+        patch_get = mock.patch('music.services.requests.get', side_effect=self.search)
+        patch_wait.start()
+        patch_get.start()
+        self.addCleanup(mock.patch.stopall)
+
+    def albums(self, *rows):
+        Album.objects.bulk_create([Album(**{'title': 'T', 'format': 'Album', 'year': 1994, 'genres': ['Rock'],
+                                            'styles': [], **r}) for r in rows])
+
+    def search(self, url, params, **kwargs):
+        self.requests.append(params)
+        found = [m for m in self.masters if all(str(m[k]) == str(params[k]) for k in ('year', 'style') if k in params and k in m)]
+        if 'style' not in params and self.elsewhere:
+            found = []
+        items = len(found) + (self.elsewhere if 'style' not in params else 0)
+        page = params['page']
+        return response({'pagination': {'pages': min(100, ceil(items / 100)), 'items': items},
+                         'results': found[(page - 1) * 100:page * 100]})
+
+    def test_covers_match_by_id_and_spacer_means_no_cover(self):
+        self.albums({'id': 1}, {'id': 2}, {'id': 3})
+        self.masters = [{'id': 1, 'cover_image': COVER}, {'id': 2, 'cover_image': 'https://x/spacer.gif'},
+                        {'id': 999, 'cover_image': COVER}]
+        covers.run()
+        rows = dict(Album.objects.values_list('id', 'cover_url'))
+        self.assertEqual(rows, {1: COVER, 2: None, 3: None})
+        self.assertFalse(Album.objects.filter(cover_checked_at=None).exists())
+
+    def test_group_discogs_counts_over_10000_is_split_by_style(self):
+        self.albums({'id': 1, 'styles': ['Punk']}, {'id': 2, 'styles': ['Prog Rock']})
+        self.masters = [{'id': 1, 'style': 'Punk', 'cover_image': COVER}, {'id': 2, 'style': 'Prog Rock', 'cover_image': COVER}]
+        self.elsewhere = 30000
+        covers.run()
+        self.assertEqual([(p.get('style'), p['page']) for p in self.requests], [(None, 1), ('Prog Rock', 1), ('Punk', 1)])
+        self.assertEqual(dict(Album.objects.values_list('id', 'cover_url')), {1: COVER, 2: COVER})
+
+    def test_rerun_after_everything_is_checked_makes_no_calls(self):
+        self.albums({'id': 1}, {'id': 2, 'year': 1995})
+        covers.run()
+        self.requests.clear()
+        covers.run()
+        self.assertEqual(self.requests, [])

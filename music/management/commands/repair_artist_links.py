@@ -4,8 +4,9 @@ import requests
 from django.core.management.base import BaseCommand, CommandError
 
 from music.models import Album, Artist
-from music.services import DiscogsUnavailable, ExternalMusicService, wait_for_discogs_budget
-from music.views import VARIOUS_ARTISTS_ID, get_or_create_artist
+from music.services import JOB_CALLS_PER_MINUTE, DiscogsUnavailable, ExternalMusicService, wait_for_discogs_budget
+from music.views import VARIOUS_ARTISTS_ID, get_or_create_artist, is_discogs_id
+from warehouse import models as warehouse
 
 
 class Command(BaseCommand):
@@ -35,6 +36,12 @@ class Command(BaseCommand):
         self.stdout.write(self.style.SUCCESS(f'Relinked {relinked}, skipped {skipped}'))
 
     def credited_artist(self, album):
+        if is_discogs_id(album.discogs_id):
+            credit = (warehouse.Artist.objects.filter(id__in=warehouse.Album.objects.filter(
+                id=album.discogs_id, title__isnull=False).values('artist_id'), name__isnull=False)
+                .values('id', 'name').first())
+            if credit:
+                return credit
         record = self.fetch(f'masters/{album.discogs_id}', album)
         if record:
             return next(iter(record.get('artists') or []), None)
@@ -44,7 +51,7 @@ class Command(BaseCommand):
         return credit if same_name else None
 
     def artist_for(self, credit):
-        wait_for_discogs_budget(1)
+        wait_for_discogs_budget(1, limit=JOB_CALLS_PER_MINUTE)
         try:
             artist = get_or_create_artist(credit['id'])
         except DiscogsUnavailable:
@@ -55,7 +62,7 @@ class Command(BaseCommand):
 
     def fetch(self, endpoint, album):
         for _ in range(3):
-            wait_for_discogs_budget(1)
+            wait_for_discogs_budget(1, limit=JOB_CALLS_PER_MINUTE)
             try:
                 return self.discogs._make_request(endpoint)
             except requests.exceptions.RequestException as e:

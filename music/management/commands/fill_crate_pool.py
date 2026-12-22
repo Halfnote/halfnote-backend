@@ -2,16 +2,16 @@ import random
 import time
 from collections import Counter
 
-import requests
 from django.core.management.base import BaseCommand, CommandError
+from django.db.models import Q
 
 from music.crate import DECADE_SHARES, GENRE_SHARES, split
 from music.models import Album
-from music.services import DiscogsUnavailable, ExternalMusicService, wait_for_discogs_budget
+from music.services import JOB_CALLS_PER_MINUTE, DiscogsUnavailable, wait_for_discogs_budget
 from music.views import import_album_from_discogs
+from warehouse import models as warehouse
 
-PAGES_PER_FILTER = 10  # 10 pages of 50: the 500 most-owned albums
-MAX_CALLS_PER_IMPORT = 3  # master, main release, artist details
+MAX_CALLS_PER_IMPORT = 1  # artist details, when the artist isn't in the warehouse
 # Each round adds this many albums in the full genre mix, so a crash leaves the pool balanced but for one round.
 # 80 splits into whole numbers for 8 equal genres; 100 would round the spare half-albums to the same genres every round.
 ROUND_SIZE = 80
@@ -24,8 +24,6 @@ class Command(BaseCommand):
         parser.add_argument('--target', type=int, default=2000)
 
     def handle(self, *args, target, **options):
-        self.discogs = ExternalMusicService()
-        self.pages = {}
         pool = Album.objects.filter(in_crate_pool=True)
         genre_weights = {slot: share for slot, (share, _) in GENRE_SHARES.items()}
         planned, added_by_slot = Counter(), Counter()
@@ -40,7 +38,7 @@ class Command(BaseCommand):
                     added += got
                 self.stdout.write(f'  +{added}, pool {pool.count()}')
                 if added == 0:
-                    raise CommandError('Discogs has no more albums for these shares; lower --target')
+                    raise CommandError('The warehouse has no more albums for these shares; lower --target')
         finally:
             self.stdout.write('Added this run: ' + ' · '.join(
                 f'{slot} {added_by_slot[slot]}/{planned[slot]}' for slot in GENRE_SHARES))
@@ -61,29 +59,17 @@ class Command(BaseCommand):
         return added
 
     def fill_cell(self, filters, decade, quota):
-        def fetch(i, page):
-            return self.search({**filters[i], 'type': 'master', 'format': 'Album', 'year': f'{decade}-{decade + 9}',
-                                'sort': 'have', 'sort_order': 'desc', 'per_page': 50, 'page': page}) or {}
-
-        # Page 1 of each filter tells us how many pages exist, so no call goes to a page past the end.
-        first_pages = {i: fetch(i, 1) for i in range(len(filters))}
-        pages = [(i, page) for i, data in first_pages.items()
-                 for page in range(1, min(PAGES_PER_FILTER, data.get('pagination', {}).get('pages', 0)) + 1)]
-        # Alternative has several styles; it still visits only PAGES_PER_FILTER pages, each from a random style.
-        pages = random.sample(pages, min(PAGES_PER_FILTER, len(pages)))
+        tags = Q()
+        for f in filters:
+            tags |= Q(genres__contains=[f['genre']]) if 'genre' in f else Q(styles__contains=[f['style']])
+        candidates = (warehouse.Album.objects.filter(tags, title__isnull=False, year__range=(decade, decade + 9))
+                      .exclude(cover_url=None).order_by('?').values_list('id', flat=True))
         added = 0
-        for i, page in pages:
+        for album_id in candidates:
             if added >= quota:
                 break
-            results = list((first_pages[i] if page == 1 else fetch(i, page)).get('results', []))
-            random.shuffle(results)
-            for result in results:
-                if added >= quota:
-                    break
-                cover = result.get('cover_image') or ''
-                # Discogs serves a spacer.gif placeholder when a master has no image.
-                if cover and 'spacer.gif' not in cover and self.add(str(result['id'])):
-                    added += 1
+            if self.add(str(album_id)):
+                added += 1
         return added
 
     def add(self, discogs_id):
@@ -98,7 +84,7 @@ class Command(BaseCommand):
 
     def import_album(self, discogs_id):
         for attempt in range(2):
-            wait_for_discogs_budget(MAX_CALLS_PER_IMPORT)
+            wait_for_discogs_budget(MAX_CALLS_PER_IMPORT, limit=JOB_CALLS_PER_MINUTE)
             try:
                 return import_album_from_discogs(discogs_id)
             except DiscogsUnavailable:
@@ -106,22 +92,3 @@ class Command(BaseCommand):
                     time.sleep(60)
         self.stdout.write(f'    skipped {discogs_id}: Discogs import failed')
         return None
-
-    def search(self, params):
-        key = tuple(sorted(params.items()))
-        if key not in self.pages:
-            self.pages[key] = self.fetch_search(params)
-        return self.pages[key]
-
-    def fetch_search(self, params):
-        for _ in range(3):
-            wait_for_discogs_budget(1)
-            try:
-                return self.discogs._make_request('database/search', params)
-            except requests.exceptions.HTTPError as e:
-                if e.response is not None and e.response.status_code == 404:
-                    return None
-                if e.response is None or e.response.status_code != 429:
-                    raise
-                time.sleep(60)
-        raise CommandError('Discogs kept rate-limiting searches. Re-run to resume.')

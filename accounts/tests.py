@@ -295,7 +295,7 @@ class OnboardingStepTests(TestCase):
         self.assertEqual(self.put_favorites([]).status_code, 200)
         self.assertEqual(self.user.favorite_albums.count(), 0)
 
-    @mock.patch('music.views.ExternalMusicService.get_album_details', return_value=None)
+    @mock.patch('music.services.ExternalMusicService.get_album_details', return_value=None)
     def test_unknown_album_is_rejected_without_saving(self, discogs):
         self.put_favorites(['0'])
         self.assertEqual(self.put_favorites(['0', '999']).status_code, 400)
@@ -304,7 +304,7 @@ class OnboardingStepTests(TestCase):
 
     def test_only_plain_numeric_discogs_ids_are_imported(self):
         details = {'title': 'M', 'artist': 'X'}
-        with mock.patch('music.views.ExternalMusicService.get_album_details', return_value=details) as discogs, \
+        with mock.patch('music.services.ExternalMusicService.get_album_details', return_value=details) as discogs, \
                 mock.patch('music.views.get_or_create_artist', return_value=None):
             for bad in ('1196330?x=1', '../artists/1', '01196330', '1196330\n', '١٢٣', 'abc'):
                 self.assertEqual(self.put_favorites([bad]).status_code, 400, bad)

@@ -15,6 +15,11 @@ class SongSerializer(serializers.ModelSerializer):
 
 class ArtistSerializer(serializers.ModelSerializer):
     """Serializer for Artist model with all Discogs fields"""
+    discogs_url = serializers.SerializerMethodField()
+
+    def get_discogs_url(self, artist):
+        return f'https://www.discogs.com/artist/{artist.discogs_id}'
+
     class Meta:
         model = Artist
         fields = [
@@ -146,13 +151,17 @@ class ReviewWriteSerializer(serializers.ModelSerializer):
 class AlbumSerializer(serializers.ModelSerializer):
     genres = GenreSerializer(many=True, read_only=True)
     artist_rel = ArtistSerializer(read_only=True)
+    discogs_url = serializers.SerializerMethodField()
+
+    def get_discogs_url(self, album):
+        return f'https://www.discogs.com/master/{album.discogs_id}'
 
     class Meta:
         model = Album
         fields = [
             'id', 'title', 'artist', 'artist_rel', 'year', 'cover_url', 'artist_photo_url',
             'discogs_id', 'label', 'genres', 'discogs_genres', 'discogs_styles',
-            'tracklist', 'credits', 'created_at', 'updated_at'
+            'tracklist', 'credits', 'discogs_url', 'created_at', 'updated_at'
         ]
 
 class AlbumSearchResultSerializer(serializers.Serializer):

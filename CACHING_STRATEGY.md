@@ -103,7 +103,7 @@ else:
 | **Activity Feeds** | Not cached | Removed: the key ignored offset and limit, and a followee's write could not clear a follower's feed |
 | **User Reviews (Profile)** | Not cached | Removed: reviews carry per-viewer `is_liked_by_user` but the key was shared |
 | **User Lists (Profile)** | 8 minutes | Moderate frequency, updated more often than reviews |
-| **Album Metadata** | Not cached | The first view saves the album from Discogs and later views read the DB; reviews carry per-viewer `is_liked_by_user` |
+| **Album Metadata** | Not cached | The first view copies the album from the warehouse (or Discogs if missing) and later views read the DB; reviews carry per-viewer `is_liked_by_user` |
 | **User Profile, Followers/Following Lists** | Not cached | Removed: `is_following` is per viewer but the key was shared |
 | **User Activity, Review Likes** | Not cached | Removed: reviews carry per-viewer `is_liked_by_user` but the key was shared |
 | **Artist Page, Artist Search** | 24 hours, then kept 7 days in case Discogs fails. Discogs results only | Stats, reviews and follows are read from the DB on every request |

@@ -13,7 +13,6 @@ urlpatterns = [
     path('recently-viewed/', views.recently_viewed, name='recently-viewed'),
 
     # Artists
-    path('artists/search/', views.search_artists, name='artist-search'),
     path('artists/<str:discogs_id>/', views.artist_detail, name='artist-detail'),
     path('artists/<str:discogs_id>/follow/', views.follow_artist, name='artist-follow'),
 
