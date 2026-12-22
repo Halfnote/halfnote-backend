@@ -152,9 +152,15 @@ REST_FRAMEWORK = {
         'rest_framework.parsers.MultiPartParser',
         'rest_framework.parsers.FormParser',
     ],
+    'DEFAULT_THROTTLE_CLASSES': [
+        'rest_framework.throttling.UserRateThrottle',
+    ],
     'DEFAULT_THROTTLE_RATES': {
+        'user': '120/min',
         'search': '30/min',
+        'sign_in': '10/min',
     },
+    'NUM_PROXIES': 3,
 }
 
 # JWT Configuration

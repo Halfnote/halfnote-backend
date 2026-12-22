@@ -9,6 +9,7 @@ import requests
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from django.contrib.auth import get_user_model
+from django.core.cache import cache
 from django.test import TestCase, override_settings
 from django.utils import timezone
 from rest_framework.test import APIClient
@@ -38,6 +39,25 @@ class TokenRefreshTests(TestCase):
     def test_invalid_refresh_token_is_rejected(self):
         response = self.client.post(TOKEN_REFRESH_URL, {'refresh': 'not-a-real-token'}, format='json')
         self.assertEqual(response.status_code, 401)
+
+
+class LoginRequiredTests(TestCase):
+    def setUp(self):
+        cache.clear()
+
+    def test_anonymous_request_to_a_private_endpoint_is_401(self):
+        self.assertEqual(APIClient().get('/api/music/albums/1/').status_code, 401)
+
+    def test_login_is_open_to_anonymous_clients(self):
+        person('dee')
+        response = APIClient().post('/api/accounts/login/', {'login': 'dee', 'password': 'x'}, format='json')
+        self.assertEqual(response.status_code, 200)
+
+    def test_11th_sign_in_attempt_in_a_minute_is_429(self):
+        client = APIClient()
+        codes = [client.post('/api/accounts/login/', {'login': 'nobody', 'password': 'x'}, format='json').status_code
+                 for _ in range(11)]
+        self.assertEqual(codes, [401] * 10 + [429])
 
 
 SIGNING_KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
@@ -73,6 +93,7 @@ def apple_response(status, **body):
 )
 class SignInTests(TestCase):
     def setUp(self):
+        cache.clear()
         self.client = APIClient()
         public = SimpleNamespace(key=SIGNING_KEY.public_key())
         for keys in (social._apple_keys, social._google_keys):
@@ -193,7 +214,7 @@ class SignInTests(TestCase):
 
     def test_user_search_never_returns_emails(self):
         User.objects.create_user(username='dee', email='dee@example.com', password='x', onboarded_at=timezone.now())
-        users = APIClient().get('/api/accounts/users/search/?q=dee').data['users']
+        users = client_for().get('/api/accounts/users/search/?q=dee').data['users']
         self.assertEqual(users[0]['username'], 'dee')
         self.assertNotIn('email', users[0])
 
@@ -278,7 +299,7 @@ class OnboardingStepTests(TestCase):
         self.assertIn("'avatar_preset': 'frog'", str(following))
 
     def test_unfinished_users_are_hidden_publicly(self):
-        anon = APIClient()
+        anon = client_for()
         self.assertEqual(anon.get('/api/accounts/users/user00000000/').status_code, 404)
         self.assertEqual(anon.get('/api/accounts/users/search/?q=user0').data['users'], [])
 
@@ -353,10 +374,8 @@ class ProfileTests(TestCase):
     def test_switched_off_fields_hidden_from_everyone_but_the_owner(self):
         self.client.put('/api/accounts/profile/', {'show_location': False, 'show_rating_spread': False}, format='json')
         theirs = self.others_view()
-        anon = APIClient().get('/api/accounts/users/juno/').data
-        for data in (theirs, anon):
-            self.assertIsNone(data['location'])
-            self.assertIsNone(data['rating_counts'])
+        self.assertIsNone(theirs['location'])
+        self.assertIsNone(theirs['rating_counts'])
         for data in (self.client.get('/api/accounts/profile/').data, self.client.get('/api/accounts/users/juno/').data):
             self.assertEqual(data['location'], 'Greenpoint, NY')
             self.assertEqual(sum(data['rating_counts']), 3)
@@ -373,9 +392,9 @@ def person(username, name='', onboarded=True):
     )
 
 
-def client_for(user):
+def client_for(user=None):
     client = APIClient()
-    client.force_authenticate(user)
+    client.force_authenticate(user or User.objects.get_or_create(username='onlooker')[0])
     return client
 
 
@@ -391,7 +410,7 @@ class FollowListTests(TestCase):
             star.following.add(User.objects.get(username=name))
 
         for kind in ('followers', 'following'):
-            pages = [APIClient().get(f'/api/accounts/users/star/{kind}/?offset={o}&limit=2').data for o in (0, 2, 4)]
+            pages = [client_for().get(f'/api/accounts/users/star/{kind}/?offset={o}&limit=2').data for o in (0, 2, 4)]
             self.assertEqual([p['username'] for page in pages for p in page], sorted(names), kind)
 
     def test_rows_are_slim_and_say_whether_you_follow_them(self):
@@ -410,16 +429,16 @@ class FollowListTests(TestCase):
         star.following.add(half)
 
         for kind in ('followers', 'following'):
-            self.assertEqual(APIClient().get(f'/api/accounts/users/star/{kind}/').data, [], kind)
-            self.assertEqual(APIClient().get(f'/api/accounts/users/half/{kind}/').status_code, 404, kind)
-        profile = APIClient().get('/api/accounts/users/star/').data
+            self.assertEqual(client_for().get(f'/api/accounts/users/star/{kind}/').data, [], kind)
+            self.assertEqual(client_for().get(f'/api/accounts/users/half/{kind}/').status_code, 404, kind)
+        profile = client_for().get('/api/accounts/users/star/').data
         self.assertEqual((profile['follower_count'], profile['following_count']), (0, 0))
 
     def test_bad_paging_is_a_400_not_a_crash(self):
         person('star')
         for path in ('followers', 'following', 'reviews'):
             for query in ('limit=abc', 'offset=-1', 'limit=-5'):
-                response = APIClient().get(f'/api/accounts/users/star/{path}/?{query}')
+                response = client_for().get(f'/api/accounts/users/star/{path}/?{query}')
                 self.assertEqual(response.status_code, 400, f'{path}?{query}')
 
 
@@ -450,7 +469,7 @@ class FollowTests(TestCase):
 
 class PeopleSearchTests(TestCase):
     def search(self, q, client=None):
-        return [u['username'] for u in (client or APIClient()).get('/api/accounts/users/search/', {'q': q}).data['users']]
+        return [u['username'] for u in (client or client_for()).get('/api/accounts/users/search/', {'q': q}).data['users']]
 
     def test_ranks_exact_then_followed_then_username_prefix_then_name_word_prefix(self):
         me = person('me')
@@ -480,7 +499,7 @@ class PeopleSearchTests(TestCase):
 
     def test_rows_are_slim_so_hidden_location_does_not_leak(self):
         User.objects.filter(pk=person('juno').pk).update(location='Greenpoint, NY', show_location=False)
-        users = APIClient().get('/api/accounts/users/search/', {'q': 'juno'}).data['users']
+        users = client_for().get('/api/accounts/users/search/', {'q': 'juno'}).data['users']
         self.assertEqual(set(users[0]), PERSON_FIELDS)
 
 
