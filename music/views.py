@@ -182,7 +182,6 @@ def search_query(request):
 
 
 @api_view(['GET'])
-@permission_classes([AllowAny])
 @throttle_classes([SearchThrottle])
 def search(request):
     """Albums from our database, then the warehouse; Discogs only when neither has a match."""
@@ -249,7 +248,6 @@ def fetch_discogs_albums(query, search_type='q'):
 # ============================================================================
 
 @api_view(['GET'])
-@permission_classes([AllowAny])
 def album_detail(request, discogs_id):
     """Get album details with reviews"""
     album = import_album_from_discogs(discogs_id)
@@ -612,7 +610,6 @@ def onboarding_albums(request):
 # ============================================================================
 
 @api_view(['GET', 'POST'])
-@permission_classes([AllowAny])
 def review_comments(request, review_id):
     """Get or create comments for a review"""
     review = get_object_or_404(Review, id=review_id)
@@ -634,9 +631,6 @@ def review_comments(request, review_id):
         return Response({'comments': serializer.data})
     
     elif request.method == 'POST':
-        if not request.user.is_authenticated:
-            return Response({'error': 'Authentication required'}, status=401)
-        
         comment = Comment.objects.create(
             user=request.user,
             review=review,
@@ -661,7 +655,6 @@ def review_comments(request, review_id):
 # ============================================================================
 
 @api_view(['GET', 'POST'])
-@permission_classes([AllowAny])
 def lists_view(request):
     """Get public lists or create a new list"""
     if request.method == 'GET':
@@ -678,9 +671,6 @@ def lists_view(request):
         })
     
     elif request.method == 'POST':
-        if not request.user.is_authenticated:
-            return Response({'error': 'Authentication required'}, status=401)
-        
         list_obj = List.objects.create(
             user=request.user,
             name=request.data.get('name', ''),
@@ -692,14 +682,13 @@ def lists_view(request):
 
 
 @api_view(['GET'])
-@permission_classes([AllowAny])
 def user_lists(request, username):
     """Get lists by a specific user"""
     
     user = get_object_or_404(User, username=username)
     
     # Show public lists, or all lists if viewing own profile
-    if request.user.is_authenticated and request.user == user:
+    if request.user == user:
         lists = List.objects.filter(user=user)
     else:
         lists = List.objects.filter(user=user, is_public=True)
@@ -711,18 +700,17 @@ def user_lists(request, username):
 
 
 @api_view(['GET', 'PUT', 'DELETE'])
-@permission_classes([AllowAny])
 def list_detail(request, list_id):
     """Get, update, or delete a specific list"""
     list_obj = get_object_or_404(List.objects.prefetch_related('items__album__songs'), id=list_id)
     
     # Check permissions for non-public lists
-    if not list_obj.is_public and (not request.user.is_authenticated or request.user != list_obj.user):
+    if not list_obj.is_public and request.user != list_obj.user:
         return Response({'error': 'List not found'}, status=404)
     
     if request.method == 'GET':
         # Cache for GET requests only
-        cache_key = f'list_detail_{list_id}_{request.user.id if request.user.is_authenticated else "anon"}'
+        cache_key = f'list_detail_{list_id}_{request.user.id}'
         cached_data = cache.get(cache_key)
         
         if cached_data:
@@ -737,7 +725,7 @@ def list_detail(request, list_id):
     
     elif request.method == 'PUT':
         # Only owner can update
-        if not request.user.is_authenticated or request.user != list_obj.user:
+        if request.user != list_obj.user:
             return Response({'error': 'Permission denied'}, status=403)
         
         list_obj.name = request.data.get('name', list_obj.name)
@@ -747,7 +735,6 @@ def list_detail(request, list_id):
         
         # Clear relevant caches
         cache_keys = [
-            f'list_detail_{list_id}_anon',
             f'list_detail_{list_id}_{request.user.id}',
             f'user_lists_{list_obj.user.username}',
         ]
@@ -764,7 +751,7 @@ def list_detail(request, list_id):
     
     elif request.method == 'DELETE':
         # Only owner can delete
-        if not request.user.is_authenticated or request.user != list_obj.user:
+        if request.user != list_obj.user:
             return Response({'error': 'Permission denied'}, status=403)
         
         list_obj.delete()
@@ -772,13 +759,12 @@ def list_detail(request, list_id):
 
 
 @api_view(['GET'])
-@permission_classes([AllowAny])
 def list_likes(request, list_id):
     """Get users who liked a list with caching"""
     list_obj = get_object_or_404(List, id=list_id)
     
     # Check permissions for non-public lists
-    if not list_obj.is_public and (not request.user.is_authenticated or request.user != list_obj.user):
+    if not list_obj.is_public and request.user != list_obj.user:
         return Response({'error': 'List not found'}, status=404)
     
     offset = int(request.GET.get('offset', 0))
@@ -903,7 +889,6 @@ def artist_follower_count(artist):
 
 
 @api_view(['GET'])
-@permission_classes([AllowAny])
 def artist_detail(request, discogs_id):
     artist = get_or_create_artist(discogs_id)
     if not artist:
@@ -967,7 +952,6 @@ def follow_artist(request, discogs_id):
 # ============================================================================
 
 @api_view(['GET'])
-@permission_classes([AllowAny])
 def genres(request):
     """Get all available genres with caching"""
     cache_key = 'all_genres'
@@ -985,7 +969,6 @@ def genres(request):
     return Response({'genres': serializer.data})
 
 @api_view(['GET'])
-@permission_classes([AllowAny])
 def review_likes(request, review_id):
     """Get users who liked a review"""
     review = get_object_or_404(Review, id=review_id)

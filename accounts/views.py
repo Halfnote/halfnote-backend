@@ -9,14 +9,15 @@ from django.contrib.auth import authenticate, get_user_model
 from django.core.exceptions import ValidationError
 from django.core.validators import validate_email
 from django.db import IntegrityError, transaction
-from django.db.models import Case, Exists, IntegerField, OuterRef, Q, Value, When, prefetch_related_objects
+from django.db.models import Case, Exists, IntegerField, OuterRef, Q, When, prefetch_related_objects
 from django.db.models.functions import Lower
 from django.shortcuts import get_object_or_404
 from rest_framework import status
 from rest_framework.exceptions import ParseError
-from rest_framework.decorators import api_view, permission_classes
+from rest_framework.decorators import api_view, permission_classes, throttle_classes
 from rest_framework.permissions import IsAuthenticated, AllowAny
 from rest_framework.response import Response
+from rest_framework.throttling import AnonRateThrottle
 from rest_framework_simplejwt.exceptions import InvalidToken
 from rest_framework_simplejwt.tokens import RefreshToken
 from rest_framework_simplejwt.views import TokenRefreshView
@@ -71,8 +72,13 @@ def placeholder_username():
     return f"user{secrets.token_hex(10)}"
 
 
+class SignInThrottle(AnonRateThrottle):
+    scope = "sign_in"
+
+
 @api_view(["POST"])
 @permission_classes([AllowAny])
+@throttle_classes([SignInThrottle])
 def register(request):
     email = (request.data.get("email") or "").strip().lower()
     password = request.data.get("password") or ""
@@ -110,6 +116,7 @@ def register(request):
 
 @api_view(["POST"])
 @permission_classes([AllowAny])
+@throttle_classes([SignInThrottle])
 def login(request):
     """`login` is a username or an email; `username` is still accepted from older clients."""
     identifier = (
@@ -169,6 +176,7 @@ def find_or_create_social_user(provider, verified, name):
 
 @api_view(["POST"])
 @permission_classes([AllowAny])
+@throttle_classes([SignInThrottle])
 def social_auth(request, provider):
     data = request.data
     missing = [f for f in SOCIAL_FIELDS[provider] if not data.get(f)]
@@ -294,7 +302,6 @@ def onboarded_user(username):
 
 
 @api_view(["GET"])
-@permission_classes([AllowAny])
 def user_reviews(request, username):
     """Get reviews by a specific user with optimized queries"""
     user = get_object_or_404(User, username=username)
@@ -312,7 +319,6 @@ def user_reviews(request, username):
 
 
 @api_view(["GET"])
-@permission_classes([AllowAny])
 def user_profile(request, username):
     """Get public user profile"""
     user = onboarded_user(username)
@@ -323,14 +329,10 @@ def user_profile(request, username):
 
 def people(queryset, request):
     """Onboarded users, each annotated with whether the caller follows them."""
-    if request.user.is_authenticated:
-        follows = User.following.through.objects.filter(
-            from_user_id=request.user.pk, to_user_id=OuterRef("pk")
-        )
-        is_following = Exists(follows)
-    else:
-        is_following = Value(False)
-    return queryset.filter(onboarded_at__isnull=False).annotate(is_following=is_following)
+    follows = User.following.through.objects.filter(
+        from_user_id=request.user.pk, to_user_id=OuterRef("pk")
+    )
+    return queryset.filter(onboarded_at__isnull=False).annotate(is_following=Exists(follows))
 
 
 @api_view(["POST", "DELETE"])
@@ -356,7 +358,6 @@ def follow_user(request, username):
 
 
 @api_view(["GET"])
-@permission_classes([AllowAny])
 def user_followers(request, username):
     user = onboarded_user(username)
     rows = people(user.followers.order_by("username"), request)[page(request)]
@@ -364,7 +365,6 @@ def user_followers(request, username):
 
 
 @api_view(["GET"])
-@permission_classes([AllowAny])
 def user_following(request, username):
     user = onboarded_user(username)
     rows = people(user.following.order_by("username"), request)[page(request)]
@@ -372,7 +372,6 @@ def user_following(request, username):
 
 
 @api_view(["GET"])
-@permission_classes([AllowAny])
 def search_users(request):
     query = request.GET.get("q", "").strip()
     if len(query) < 2:
@@ -425,7 +424,6 @@ def favorite_albums(request):
 
 
 @api_view(["GET"])
-@permission_classes([AllowAny])
 def user_activity(request, username):
     """Get activity feed for a specific user with optimized queries"""
     user = get_object_or_404(User, username=username)

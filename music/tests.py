@@ -23,9 +23,9 @@ from warehouse.store import upsert_albums, upsert_artists, upsert_songs
 User = get_user_model()
 
 
-def client_for(user):
+def client_for(user=None):
     client = APIClient()
-    client.force_authenticate(user)
+    client.force_authenticate(user or User.objects.get_or_create(username='onlooker')[0])
     return client
 
 
@@ -255,7 +255,7 @@ class SearchDiscogsCallTests(TestCase):
         hits = {'results': [{'id': i, 'title': 'Artist %d - Album' % i} for i in range(25)]}
         cache.clear()
         with patch('music.views.requests.get', return_value=SimpleNamespace(ok=True, json=lambda: hits)) as get:
-            results = APIClient().get('/api/music/search/', {'q': 'artist'}).json()['results']
+            results = client_for().get('/api/music/search/', {'q': 'artist'}).json()['results']
 
         self.assertEqual(get.call_count, 1)
         self.assertEqual({r['artist_photo_url'] for r in results}, {None})
@@ -266,7 +266,7 @@ class SearchCacheTests(TestCase):
         cache.clear()
 
     def search(self, q):
-        return APIClient().get('/api/music/search/', {'q': q})
+        return client_for().get('/api/music/search/', {'q': q})
 
     def test_empty_discogs_results_are_cached(self):
         with patch('music.views.request_discogs_search', return_value=[]) as discogs:
@@ -290,7 +290,7 @@ class SearchTypeTests(TestCase):
     def search(self, q='drake', **params):
         hits = {'results': []}
         with patch('music.views.requests.get', return_value=SimpleNamespace(ok=True, json=lambda: hits)) as get:
-            response = APIClient().get('/api/music/search/', {'q': q, **params})
+            response = client_for().get('/api/music/search/', {'q': q, **params})
         sent = get.call_args.kwargs['params'] if get.called else None
         return sent, [r['title'] for r in response.json()['results']]
 
@@ -304,7 +304,7 @@ class SearchTypeTests(TestCase):
         self.assertIsNone(self.search('lorde', type='artist')[0])
 
     def test_unknown_type_is_rejected(self):
-        response = APIClient().get('/api/music/search/', {'q': 'drake', 'type': 'per_page'})
+        response = client_for().get('/api/music/search/', {'q': 'drake', 'type': 'per_page'})
         self.assertEqual(response.status_code, 400)
 
 
@@ -316,7 +316,7 @@ class SearchFreshnessTests(TestCase):
 
     def search(self, hits):
         with patch('music.views.request_discogs_search', return_value=hits) as discogs:
-            titles = [r['title'] for r in APIClient().get('/api/music/search/', {'q': 'artist'}).json()['results']]
+            titles = [r['title'] for r in client_for().get('/api/music/search/', {'q': 'artist'}).json()['results']]
         return titles, discogs.call_count
 
     def test_search_within_a_day_is_served_from_cache(self):
@@ -341,12 +341,12 @@ class SearchAbuseTests(TestCase):
         self.enterContext(patch('music.views.request_discogs_search', return_value=[]))
 
     def test_one_client_is_throttled_after_30_searches_a_minute(self):
-        client = APIClient()
+        client = client_for()
         codes = [client.get('/api/music/search/', {'q': f'q{i}'}).status_code for i in range(31)]
         self.assertEqual(codes[-2:], [200, 429])
 
     def test_overlong_query_is_rejected(self):
-        self.assertEqual(APIClient().get('/api/music/search/', {'q': 'a' * 101}).status_code, 400)
+        self.assertEqual(client_for().get('/api/music/search/', {'q': 'a' * 101}).status_code, 400)
 
 
 class DiscogsBudgetTests(TestCase):
@@ -360,7 +360,7 @@ class DiscogsBudgetTests(TestCase):
             for _ in range(DISCOGS_CALLS_PER_MINUTE):
                 service._make_request('releases/1')
         with patch('music.views.requests.get') as get:
-            results = APIClient().get('/api/music/search/', {'q': 'artist'}).json()['results']
+            results = client_for().get('/api/music/search/', {'q': 'artist'}).json()['results']
         get.assert_not_called()
         self.assertEqual([r['title'] for r in results], ['Ours'])
 
@@ -392,7 +392,7 @@ class SearchLocalAlbumsTests(TestCase):
         Album.objects.create(title='Both', artist='Local Band', discogs_id='222')
 
     def search(self):
-        return [(r['id'], r['title']) for r in APIClient().get('/api/music/search/', {'q': 'local band'}).json()['results']]
+        return [(r['id'], r['title']) for r in client_for().get('/api/music/search/', {'q': 'local band'}).json()['results']]
 
     def test_local_albums_answer_without_discogs(self):
         with patch('music.views.request_discogs_search') as discogs:
@@ -419,7 +419,7 @@ class SearchAverageRatingTests(TestCase):
         Review.objects.create(album=self.album, user=self.a, rating=8, created_at=now)
 
     def ratings(self):
-        return {r['id']: r['average_rating'] for r in APIClient().get('/api/music/search/', {'q': 'artist'}).json()['results']}
+        return {r['id']: r['average_rating'] for r in client_for().get('/api/music/search/', {'q': 'artist'}).json()['results']}
 
     def test_results_carry_latest_rated_average_or_null(self):
         self.assertEqual(self.ratings(), {123: 8, 456: None})
@@ -577,12 +577,12 @@ class RepeatReviewStatsTests(TestCase):
         self.review(self.b, 6)
         self.review(self.b, None)
         self.review(c, None)
-        data = APIClient().get('/api/music/albums/123/').data
+        data = client_for().get('/api/music/albums/123/').data
         self.assertEqual((data['rating_count'], data['review_count']), (2, 3))
 
     def test_rating_count_is_zero_without_ratings(self):
         self.review(self.a, None)
-        data = APIClient().get('/api/music/albums/123/').data
+        data = client_for().get('/api/music/albums/123/').data
         self.assertEqual((data['rating_count'], data['average_rating']), (0, None))
 
     def test_album_card_shows_most_recent_review(self):
@@ -612,8 +612,8 @@ class AlbumReviewOrderTests(TestCase):
         self.assertEqual(self.rows(client_for(self.viewer)),
                          [('maraq', True), ('kofiadj', False), ('priyaplays', False)])
 
-    def test_anonymous_gets_newest_first_and_no_follows(self):
-        self.assertEqual(self.rows(APIClient()),
+    def test_viewer_following_nobody_gets_newest_first(self):
+        self.assertEqual(self.rows(client_for()),
                          [('kofiadj', False), ('priyaplays', False), ('maraq', False)])
 
 
@@ -993,7 +993,7 @@ class AlbumSongsTests(TestCase):
         album = Album.objects.create(title='Album', artist='Artist', discogs_id='123')
         b1 = Song.objects.create(album=album, position='B1', title='Second', sort_order=2, duration_seconds=252)
         a1 = Song.objects.create(album=album, position='A1', title='First', sort_order=1)
-        data = APIClient().get('/api/music/albums/123/').data['album']
+        data = client_for().get('/api/music/albums/123/').data['album']
         self.assertEqual(data['songs'], [
             {'id': a1.id, 'position': 'A1', 'title': 'First', 'duration_seconds': None},
             {'id': b1.id, 'position': 'B1', 'title': 'Second', 'duration_seconds': 252},
@@ -1005,7 +1005,7 @@ class AlbumSongsTests(TestCase):
 
     def test_tracklist_keeps_the_discogs_shape_after_import(self):
         with patch.object(ExternalMusicService, 'get_album_details', return_value={**DISCOGS_ALBUM, 'tracklist': TRACKS}):
-            data = APIClient().get('/api/music/albums/777/').data['album']
+            data = client_for().get('/api/music/albums/777/').data['album']
         self.assertEqual(data['tracklist'], [
             TRACKS[0], {**TRACKS[1], 'position': '2'}, TRACKS[2], {**TRACKS[3], 'duration': ''}])
 
@@ -1068,7 +1068,7 @@ class FavoriteSongTests(TestCase):
         Activity.objects.create(user=self.user, activity_type='review_created', review=review)
         card = client_for(self.user).get('/api/music/feed/').data['results'][0]
         self.assertEqual(card['review']['favorite_song'], self.sky_json)
-        page = APIClient().get('/api/music/albums/123/').data
+        page = client_for().get('/api/music/albums/123/').data
         self.assertEqual(page['reviews'][0]['favorite_song'], self.sky_json)
 
 
@@ -1241,7 +1241,7 @@ class ArtistPageTests(TestCase):
         self.users = [User.objects.create_user(username=f'u{i}', password='pw', onboarded_at=timezone.now()) for i in range(3)]
 
     def page(self, hits=(), user=None, discogs_id='468108'):
-        client = client_for(user) if user else APIClient()
+        client = client_for(user)
         with patch('music.views.request_discogs_search', return_value=hits) as discogs:
             response = client.get(f'/api/music/artists/{discogs_id}/')
         self.discogs = discogs
@@ -1293,7 +1293,7 @@ class ArtistPageTests(TestCase):
         Review.objects.create(album=two, user=a, rating=3)
         data = self.page().data
         for row in data['albums']:
-            sheet = APIClient().get(f"/api/music/albums/{row['discogs_id']}/").data
+            sheet = client_for().get(f"/api/music/albums/{row['discogs_id']}/").data
             self.assertEqual((row['review_count'], row['average_rating']), (sheet['review_count'], sheet['average_rating']))
         self.assertEqual((data['review_count'], data['average_rating']), (4, 6))
 
@@ -1379,7 +1379,7 @@ class ArtistLinkTests(TestCase):
     def test_import_links_by_discogs_id_and_leaves_various_unlinked(self):
         Artist.objects.create(discogs_id='203017', name='Dave')
         for discogs_id, artist_id in (('1', '468108'), ('2', None)):
-            rel = APIClient().get(f'/api/music/albums/{discogs_id}/').data['album']['artist_rel']
+            rel = client_for().get(f'/api/music/albums/{discogs_id}/').data['album']['artist_rel']
             self.assertEqual(rel and rel['discogs_id'], artist_id)
 
     def test_repair_relinks_wrong_artists_and_leaves_unknown_albums_alone(self):
@@ -1433,7 +1433,7 @@ class WarehouseAlbumTests(TestCase):
         ]})
 
     def page(self, discogs_id='33013'):
-        return APIClient().get(f'/api/music/albums/{discogs_id}/').data['album']
+        return client_for().get(f'/api/music/albums/{discogs_id}/').data['album']
 
     def test_warehouse_album_is_copied_in_without_calling_discogs(self):
         self.loveless()
@@ -1565,7 +1565,7 @@ class WarehouseArtistTests(TestCase):
 
     def page(self):
         with patch('music.views.request_discogs_search', return_value=[]) as self.discogs:
-            return APIClient().get('/api/music/artists/468108/').data
+            return client_for().get('/api/music/artists/468108/').data
 
     def test_artist_page_comes_from_the_warehouse(self):
         upsert_artists([{'id': 468108, 'name': 'Dave (13)', 'image_url': 'https://example.com/dave.jpg',
@@ -1611,7 +1611,7 @@ class WarehouseSearchTests(TestCase):
 
     def search(self, q, hits=(), **params):
         with patch('music.views.request_discogs_search', return_value=list(hits)) as self.discogs:
-            return APIClient().get('/api/music/search/', {'q': q, **params}).json()
+            return client_for().get('/api/music/search/', {'q': q, **params}).json()
 
     def test_app_albums_come_first_then_warehouse_matches_without_discogs(self):
         Album.objects.create(title='Loveless', artist='My Bloody Valentine', discogs_id='33013',
