@@ -7,11 +7,11 @@ from django.core.management.base import BaseCommand, CommandError
 
 from music.crate import DECADE_SHARES, GENRE_SHARES, split
 from music.models import Album
-from music.services import DISCOGS_CALLS_PER_MINUTE, ExternalMusicService, discogs_calls_recent
+from music.services import DiscogsUnavailable, ExternalMusicService, wait_for_discogs_budget
 from music.views import import_album_from_discogs
 
 PAGES_PER_FILTER = 10  # 10 pages of 50: the 500 most-owned albums
-MAX_CALLS_PER_IMPORT = 4  # master, main release, artist search, artist details
+MAX_CALLS_PER_IMPORT = 3  # master, main release, artist details
 # Each round adds this many albums in the full genre mix, so a crash leaves the pool balanced but for one round.
 # 80 splits into whole numbers for 8 equal genres; 100 would round the spare half-albums to the same genres every round.
 ROUND_SIZE = 80
@@ -97,14 +97,13 @@ class Command(BaseCommand):
         return True
 
     def import_album(self, discogs_id):
-        # get_album_details hides a 429 as None, so a miss gets one retry after the window clears.
         for attempt in range(2):
-            self.wait_for_budget(MAX_CALLS_PER_IMPORT)
-            album = import_album_from_discogs(discogs_id)
-            if album is not None:
-                return album
-            if attempt == 0:
-                time.sleep(60)
+            wait_for_discogs_budget(MAX_CALLS_PER_IMPORT)
+            try:
+                return import_album_from_discogs(discogs_id)
+            except DiscogsUnavailable:
+                if attempt == 0:
+                    time.sleep(60)
         self.stdout.write(f'    skipped {discogs_id}: Discogs import failed')
         return None
 
@@ -116,7 +115,7 @@ class Command(BaseCommand):
 
     def fetch_search(self, params):
         for _ in range(3):
-            self.wait_for_budget(1)
+            wait_for_discogs_budget(1)
             try:
                 return self.discogs._make_request('database/search', params)
             except requests.exceptions.HTTPError as e:
@@ -126,7 +125,3 @@ class Command(BaseCommand):
                     raise
                 time.sleep(60)
         raise CommandError('Discogs kept rate-limiting searches. Re-run to resume.')
-
-    def wait_for_budget(self, calls):
-        while discogs_calls_recent() + calls > DISCOGS_CALLS_PER_MINUTE:
-            time.sleep(1)

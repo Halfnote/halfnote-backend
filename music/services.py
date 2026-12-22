@@ -4,6 +4,7 @@ import time
 from typing import List, Dict, Optional, Any
 from django.conf import settings
 from django.core.cache import cache
+from rest_framework.exceptions import APIException
 
 logger = logging.getLogger(__name__)
 
@@ -41,12 +42,27 @@ def discogs_budget_left():
     return discogs_calls_recent() <= DISCOGS_CALLS_PER_MINUTE
 
 
+def wait_for_discogs_budget(calls):
+    while discogs_calls_recent() + calls > DISCOGS_CALLS_PER_MINUTE:
+        time.sleep(1)
+
+
 def discogs_headers():
     # Credentials go in a header, never the URL: request errors and logs print the full URL.
     return {
         'User-Agent': 'HalfnoteApp/1.0',
         'Authorization': f'Discogs key={settings.DISCOGS_CONSUMER_KEY}, secret={settings.DISCOGS_CONSUMER_SECRET}',
     }
+
+
+class DiscogsUnavailable(APIException):
+    status_code = 503
+    default_detail = {'error': 'Discogs is busy. Try again in a minute.'}
+
+
+def raise_unless_not_found(error):
+    if getattr(error.response, 'status_code', None) != 404:
+        raise DiscogsUnavailable from error
 
 
 class ExternalMusicService:
@@ -171,9 +187,11 @@ class ExternalMusicService:
 
             # Get the main artist name
             artist_name = "Unknown Artist"
+            artist_id = None
             if 'artists' in data and data['artists']:
                 raw_artist_name = data['artists'][0].get('name', "Unknown Artist")
                 artist_name = self._clean_artist_name(raw_artist_name)
+                artist_id = data['artists'][0].get('id')
 
             # Get the tracklist with more details
             tracklist = []
@@ -227,6 +245,7 @@ class ExternalMusicService:
             album_data = {
                 'title': data.get('title', ''),
                 'artist': artist_name,
+                'artist_id': artist_id,
                 'year': data.get('year', ''),
                 'genres': data.get('genres', []),
                 'styles': data.get('styles', []),
@@ -246,36 +265,11 @@ class ExternalMusicService:
                     album_data['cover_image'] = data['images'][0].get('uri', '')
 
             return album_data
+        except requests.exceptions.RequestException as e:
+            raise_unless_not_found(e)
+            return None
         except Exception as e:
             logger.error(f"Error fetching album details from Discogs: {str(e)}")
-            return None
-
-    def search_artist(self, artist_name: str) -> Optional[str]:
-        """
-        Search for an artist by name and return their Discogs artist ID
-        """
-        logger.info(f"Searching for artist: {artist_name}")
-
-        try:
-            params = {
-                'q': artist_name,
-                'type': 'artist',
-                'per_page': 1
-            }
-
-            data = self._make_request("database/search", params)
-            results = data.get('results', [])
-
-            if results:
-                artist_id = results[0].get('id')
-                logger.info(f"Found artist ID {artist_id} for {artist_name}")
-                return str(artist_id)
-
-            logger.warning(f"No artist found for: {artist_name}")
-            return None
-
-        except Exception as e:
-            logger.error(f"Error searching for artist {artist_name}: {str(e)}")
             return None
 
     def get_artist_details(self, artist_id: str) -> Optional[Dict[str, Any]]:
@@ -316,6 +310,7 @@ class ExternalMusicService:
             artist_data = {
                 'discogs_id': str(artist_id),
                 'name': self._clean_artist_name(data.get('name', '')),
+                'discogs_name': data.get('name', ''),
                 'real_name': data.get('realname', ''),
                 'profile': data.get('profile', ''),
                 'primary_image_url': primary_image_url,
@@ -329,6 +324,9 @@ class ExternalMusicService:
 
             return artist_data
 
+        except requests.exceptions.RequestException as e:
+            raise_unless_not_found(e)
+            return None
         except Exception as e:
             logger.error(f"Error fetching artist details from Discogs: {str(e)}")
             return None 

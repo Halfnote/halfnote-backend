@@ -254,6 +254,11 @@ const albumDetails = await fetch('/api/music/albums/1123456/', {
 // Detailed album info including tracklist, credits, user reviews
 ```
 
+### Artists
+- **GET** `/api/music/artists/{discogs_id}/`: artist page with stats, discography, top reviews and members
+- **POST** / **DELETE** `/api/music/artists/{discogs_id}/follow/`: follow or unfollow, returns `{ following, follower_count }`
+- **GET** `/api/music/artists/search/?q={query}`: returns `{ results: [{ discogs_id, name, image_url }] }`
+
 ### Get Available Genres
 **GET** `/api/music/genres/`
 
@@ -1251,6 +1256,9 @@ For optimal performance in production, configure Redis Cloud:
 |--------|----------|-------------|---------------|
 | GET | `/api/music/search/?q={query}&type={q\|artist}` | Search albums via Discogs | Yes |
 | GET | `/api/music/albums/{discogs_id}/` | Get album details | Yes |
+| GET | `/api/music/artists/{discogs_id}/` | Get artist page | No |
+| POST / DELETE | `/api/music/artists/{discogs_id}/follow/` | Follow or unfollow an artist | Yes |
+| GET | `/api/music/artists/search/?q={query}` | Search artists | No |
 | GET | `/api/music/genres/` | Get available genres | No |
 
 ### Review Endpoints

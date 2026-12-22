@@ -8,13 +8,13 @@ import re
 import logging
 import requests
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import datetime, timedelta
 from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.core.cache import cache
-from django.db import transaction
-from django.db.models import Count, Exists, Max, OuterRef, Q
+from django.db import DatabaseError, transaction
+from django.db.models import Count, Exists, Max, OuterRef, Q, Sum
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from rest_framework import status
@@ -24,7 +24,7 @@ from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.throttling import UserRateThrottle
 
-from .models import fill_songs, latest_rated_average, RecentlyViewedAlbum, Song, Album, Review, Genre, Activity, ReviewLike, Comment, List, ListItem, ListLike, Artist, OnThisDay
+from .models import fill_songs, latest_rated_average, RecentlyViewedAlbum, Song, Album, Review, Genre, Activity, ReviewLike, Comment, List, ListItem, ListLike, Artist, ArtistFollow, OnThisDay
 from .serializers import (
     AlbumSerializer, SongSerializer, ReviewSerializer, ReviewWriteSerializer, AlbumSearchResultSerializer,
     ActivitySerializer, CommentSerializer, GenreSerializer,
@@ -32,7 +32,7 @@ from .serializers import (
 )
 from .crate import crate_albums
 from .onboarding import ONBOARDING_DISCOGS_IDS
-from .services import ExternalMusicService, discogs_budget_left, discogs_headers
+from .services import DiscogsUnavailable, ExternalMusicService, discogs_budget_left, discogs_headers
 
 User = get_user_model()
 
@@ -43,8 +43,11 @@ logger = logging.getLogger(__name__)
 # SEARCH VIEWS
 # ============================================================================
 
-def request_discogs_search(query, search_type='q'):
-    """Discogs master search hits, or None when Discogs failed (429, timeout, outage) or the minute budget is spent."""
+SEARCH_PAGE_SIZE = 50
+
+
+def request_discogs_search(query, search_type='q', timeout=10, **params):
+    """Discogs search hits (masters by default), or None when Discogs failed (429, timeout, outage) or the minute budget is spent."""
     if not discogs_budget_left():
         logger.warning("Discogs search skipped: minute budget spent")
         return None
@@ -54,10 +57,11 @@ def request_discogs_search(query, search_type='q'):
             params={
                 search_type: query,
                 "type": "master",
-                "per_page": 25,
+                "per_page": SEARCH_PAGE_SIZE,
+                **params,
             },
             headers=discogs_headers(),
-            timeout=(2, 10)
+            timeout=(2, timeout)
         )
     except requests.RequestException as e:
         logger.error(f"Discogs API error: {e}")
@@ -78,6 +82,12 @@ SEARCH_TYPES = ('q', 'artist')
 
 class SearchThrottle(UserRateThrottle):
     scope = 'search'
+
+
+class ArtistSearchThrottle(UserRateThrottle):
+    scope = 'artist_search'
+
+
 LOCAL_RESULTS_LIMIT = 10
 
 
@@ -108,23 +118,38 @@ def search_local_albums(query, search_type='q'):
     } for a in albums]
 
 
-def cached_discogs_albums(query, search_type='q'):
-    key_album = f"search_v2_album{hashlib.md5(query.encode()).hexdigest()}"
-    key_artist = f"search_v2_artist{hashlib.md5(query.encode()).hexdigest()}"
-    key = key_artist if search_type == 'artist' else key_album
-    fetched_at, cached_albums = cache.get(key) or (None, None)
+def cached_discogs(key, fetch):
+    fetched_at, cached = cache.get(key) or (None, None)
 
     if fetched_at and time.time() - fetched_at < SEARCH_FRESH_FOR:
-        return cached_albums, 'hit'
+        return cached, 'hit'
 
-    albums = fetch_discogs_albums(query, search_type)
-    if albums is not None:
-        cache.set(key, (time.time(), albums), SEARCH_TTL)
-        return albums, 'miss'
+    results = fetch()
+    if results is not None:
+        cache.set(key, (time.time(), results), SEARCH_TTL)
+        return results, 'miss'
 
-    if cached_albums is not None:
-        return cached_albums, 'stale'
+    if cached is not None:
+        return cached, 'stale'
     return [], 'unavailable'
+
+
+def query_hash(query):
+    return hashlib.md5(query.encode()).hexdigest()
+
+
+def cached_discogs_albums(query, search_type='q'):
+    prefix = 'albums_by_artist_' if search_type == 'artist' else 'search_v2_album'
+    return cached_discogs(prefix + query_hash(query), lambda: fetch_discogs_albums(query, search_type))
+
+
+def search_query(request):
+    query = ' '.join(request.GET.get('q', '').split()).lower()
+    if not query:
+        return None, 'Query parameter required'
+    if len(query) > SEARCH_MAX_LENGTH:
+        return None, f'Query must be at most {SEARCH_MAX_LENGTH} characters'
+    return query, None
 
 
 @api_view(['GET'])
@@ -132,11 +157,9 @@ def cached_discogs_albums(query, search_type='q'):
 @throttle_classes([SearchThrottle])
 def search(request):
     """Search Discogs for albums, plus matching albums from our database (which still answer when Discogs fails)."""
-    query = ' '.join(request.GET.get('q', '').split()).lower()
-    if not query:
-        return Response({'error': 'Query parameter required'}, status=400)
-    if len(query) > SEARCH_MAX_LENGTH:
-        return Response({'error': f'Query must be at most {SEARCH_MAX_LENGTH} characters'}, status=400)
+    query, error = search_query(request)
+    if error:
+        return Response({'error': error}, status=400)
     search_type = request.GET.get('type', 'q')
     if search_type not in SEARCH_TYPES:
         return Response({'error': "type must be 'q' or 'artist'"}, status=400)
@@ -220,59 +243,29 @@ def album_detail(request, discogs_id):
     })
 
 
-def get_or_create_artist(artist_name):
-    """
-    Get or create an Artist object from Discogs.
-    Returns the Artist instance or None if not found.
-    """
-    if not artist_name or artist_name == 'Various Artists':
+VARIOUS_ARTISTS_ID = '194'
+
+
+def is_discogs_id(value):
+    return bool(re.fullmatch(r'[1-9][0-9]*', str(value)))
+
+
+def get_or_create_artist(discogs_id):
+    discogs_id = str(discogs_id)
+    if not is_discogs_id(discogs_id) or discogs_id == VARIOUS_ARTISTS_ID:
         return None
-
-    service = ExternalMusicService()
-
-    # Try to find existing artist by name first
-    existing_artist = Artist.objects.filter(name=artist_name).first()
-    if existing_artist:
-        logger.info(f"Found existing artist: {artist_name}")
-        return existing_artist
-
-    # Search for artist on Discogs
-    artist_id = service.search_artist(artist_name)
-    if not artist_id:
-        logger.warning(f"Could not find artist on Discogs: {artist_name}")
-        return None
-
-    # Check if we already have this artist by discogs_id
-    existing_artist = Artist.objects.filter(discogs_id=artist_id).first()
-    if existing_artist:
-        logger.info(f"Found existing artist by Discogs ID: {artist_id}")
-        return existing_artist
-
-    # Fetch full artist details
-    artist_data = service.get_artist_details(artist_id)
-    if not artist_data:
-        logger.error(f"Failed to fetch artist details for ID: {artist_id}")
-        return None
-
-    # Create new artist
-    try:
-        artist = Artist.objects.create(
-            discogs_id=artist_data['discogs_id'],
-            name=artist_data['name'],
-            real_name=artist_data.get('real_name', ''),
-            profile=artist_data.get('profile', ''),
-            primary_image_url=artist_data.get('primary_image_url', ''),
-            images=artist_data.get('images', []),
-            name_variations=artist_data.get('name_variations', []),
-            urls=artist_data.get('urls', []),
-            members=artist_data.get('members', []),
-            discogs_url=artist_data.get('discogs_url', ''),
-            data_quality=artist_data.get('data_quality', '')
-        )
-        logger.info(f"Created new artist: {artist.name} (ID: {artist.discogs_id})")
+    artist = Artist.objects.filter(discogs_id=discogs_id).first()
+    if artist:
         return artist
-    except Exception as e:
-        logger.error(f"Error creating artist {artist_name}: {str(e)}")
+
+    details = ExternalMusicService().get_artist_details(discogs_id)
+    if not details:
+        return None
+    try:
+        with transaction.atomic():
+            return Artist.objects.get_or_create(discogs_id=discogs_id, defaults=details)[0]
+    except DatabaseError as e:
+        logger.error(f"Error saving artist {discogs_id}: {e}")
         return None
 
 
@@ -282,14 +275,17 @@ def import_album_from_discogs(discogs_id):
     if album:
         return album
     # The ID becomes part of a Discogs URL, so "123?x=1" or "0123" would store a second copy of album 123.
-    if not re.fullmatch(r'[1-9][0-9]*', str(discogs_id)):
+    if not is_discogs_id(discogs_id):
         return None
 
     album_data = ExternalMusicService().get_album_details(discogs_id)
     if not album_data:
         return None
 
-    artist = get_or_create_artist(album_data['artist'])
+    try:
+        artist = get_or_create_artist(album_data.get('artist_id'))
+    except DiscogsUnavailable:
+        artist = None
     with transaction.atomic():
         album, _ = Album.objects.get_or_create(discogs_id=discogs_id, defaults={
             'title': album_data['title'],
@@ -487,7 +483,7 @@ def review_cards(reviews, me):
     ids = [r.id for r in reviews]
     likes = count_by_review(ReviewLike, ids)
     comments = count_by_review(Comment, ids)
-    liked = set(ReviewLike.objects.filter(review__in=ids, user=me).values_list('review_id', flat=True))
+    liked = set(ReviewLike.objects.filter(review__in=ids, user=me.pk).values_list('review_id', flat=True))
     return [{
         'review': {
             'id': r.id, 'rating': r.rating, 'headline': r.headline, 'body': r.body, 'created_at': r.created_at,
@@ -791,33 +787,169 @@ def list_likes(request, list_id):
 
 
 # ============================================================================
-# UTILITY VIEWS
+# ARTIST VIEWS
 # ============================================================================
+
+HIDDEN_FORMATS = {'Unofficial Release', 'Compilation'}
+ARTIST_RESULTS_LIMIT = 10
+
+
+def discogs_image(result):
+    url = result.get('cover_image') or ''
+    return url if url and 'spacer.gif' not in url else None
+
+
+def fetch_discography(artist):
+    if not artist.discogs_name:
+        try:
+            details = ExternalMusicService().get_artist_details(artist.discogs_id)
+        except DiscogsUnavailable:
+            return None
+        if not details:
+            return None
+        artist.discogs_name = details['discogs_name']
+        artist.save(update_fields=['discogs_name'])
+
+    results = request_discogs_search(artist.name, 'artist', timeout=4, format='Album', per_page=100)
+    if results is None:
+        return None
+    credit = f'{artist.discogs_name} - '
+    return [{
+        'discogs_id': str(r['id']),
+        'title': r['title'][len(credit):],
+        'year': int(r['year']) if str(r.get('year') or '').isdigit() else None,
+        'cover_url': discogs_image(r),
+        'styles': r.get('style', []),
+        'genres': r.get('genre', []),
+    } for r in results if r['title'].startswith(credit) and not HIDDEN_FORMATS & set(r.get('format', []))]
+
+
+def artist_discography(artist):
+    albums, outcome = cached_discogs(f'artist_albums_{artist.discogs_id}', lambda: fetch_discography(artist))
+    saved = artist.albums.exclude(discogs_id__in=[a['discogs_id'] for a in albums]).order_by('title')
+    albums = albums + [{
+        'discogs_id': a.discogs_id,
+        'title': a.title,
+        'year': a.year,
+        'cover_url': a.cover_url or None,
+        'styles': a.discogs_styles,
+        'genres': a.discogs_genres,
+    } for a in saved]
+    return sorted(albums, key=lambda a: a['year'] or 0, reverse=True), outcome != 'unavailable'
+
+
+def most_common_genre(albums):
+    for field in ('styles', 'genres'):
+        counts = Counter(name for a in albums for name in a[field])
+        if counts:
+            return counts.most_common(1)[0][0]
+    return None
+
+
+def artist_members(artist):
+    members = sorted((m for m in artist.members if m.get('id')), key=lambda m: not m.get('active', True))
+    photos = dict(Artist.objects.filter(discogs_id__in=[str(m['id']) for m in members])
+                  .values_list('discogs_id', 'primary_image_url'))
+    return [{
+        'discogs_id': str(m['id']),
+        'name': m['name'],
+        'active': m.get('active', True),
+        'image_url': photos.get(str(m['id'])) or None,
+    } for m in members]
+
+
+def artist_follower_count(artist):
+    return artist.follows.filter(user__onboarded_at__isnull=False).count()
+
 
 @api_view(['GET'])
 @permission_classes([AllowAny])
-def artist_detail(request, artist_id):
-    """Get detailed information about a specific artist"""
-    try:
-        # Try to find by primary key first
-        artist = Artist.objects.get(pk=artist_id)
-    except (Artist.DoesNotExist, ValueError):
-        # If not found by PK, try by discogs_id
-        artist = get_object_or_404(Artist, discogs_id=artist_id)
+def artist_detail(request, discogs_id):
+    artist = get_or_create_artist(discogs_id)
+    if not artist:
+        return Response({'error': 'Artist not found'}, status=404)
 
-    from .serializers import ArtistSerializer
-    serializer = ArtistSerializer(artist)
+    albums, complete = artist_discography(artist)
+    reviews = Review.objects.filter(album__discogs_id__in=[a['discogs_id'] for a in albums])
+    latest_rated = Q(id__in=reviews.filter(rating__isnull=False).order_by('album', 'user', '-created_at')
+                     .distinct('album', 'user').values('id'))
+    stats = {row['album__discogs_id']: row for row in reviews.values('album__discogs_id').annotate(
+        people=Count('user', distinct=True),
+        raters=Count('id', filter=latest_rated),
+        total=Sum('rating', filter=latest_rated))}
+    raters = sum(row['raters'] for row in stats.values())
+    top = (reviews.exclude(headline='').annotate(like_count=Count('likes')).order_by('-like_count', '-created_at')
+           .select_related('user', 'album', 'favorite_song')[:3])
 
-    # Also include related albums
-    albums = Album.objects.filter(artist_rel=artist).select_related('artist_rel')
-    album_data = AlbumSerializer(albums, many=True).data
+    def album_row(album):
+        row = stats.get(album['discogs_id'], {'people': 0, 'raters': 0})
+        return {
+            **{key: album[key] for key in ('discogs_id', 'title', 'year', 'cover_url')},
+            'review_count': row['people'],
+            'average_rating': row['total'] / row['raters'] if row['raters'] else None,
+        }
 
     return Response({
-        'artist': serializer.data,
-        'albums': album_data,
-        'album_count': albums.count()
+        'artist': {
+            'discogs_id': artist.discogs_id,
+            'name': artist.name,
+            'image_url': artist.primary_image_url or None,
+            'genre': most_common_genre(albums),
+        },
+        'is_following': artist.follows.filter(user=request.user.pk).exists(),
+        'follower_count': artist_follower_count(artist),
+        'review_count': sum(row['people'] for row in stats.values()),
+        'average_rating': sum(row['total'] or 0 for row in stats.values()) / raters if raters else None,
+        'albums': [album_row(a) for a in albums],
+        'discography_complete': complete,
+        'top_reviews': review_cards(top, request.user),
+        'members': artist_members(artist),
     })
 
+
+@api_view(['POST', 'DELETE'])
+@permission_classes([IsAuthenticated])
+def follow_artist(request, discogs_id):
+    artist = Artist.objects.filter(discogs_id=discogs_id).first()
+    if not artist:
+        return Response({'error': 'Artist not found'}, status=404)
+    following = request.method == 'POST'
+    if following:
+        ArtistFollow.objects.get_or_create(user=request.user, artist=artist)
+    else:
+        ArtistFollow.objects.filter(user=request.user, artist=artist).delete()
+    return Response({'following': following, 'follower_count': artist_follower_count(artist)})
+
+
+def fetch_discogs_artists(query):
+    results = request_discogs_search(query, type='artist')
+    if results is None:
+        return None
+    artists = [{
+        'discogs_id': str(r['id']),
+        'name': re.sub(r'\s*\(\d+\)$', '', r['title']),
+        'image_url': discogs_image(r),
+    } for r in results if str(r['id']) != VARIOUS_ARTISTS_ID]
+    return [a for a in artists if a['image_url'] or a['name'].lower() == query][:ARTIST_RESULTS_LIMIT]
+
+
+@api_view(['GET'])
+@permission_classes([AllowAny])
+@throttle_classes([ArtistSearchThrottle])
+def search_artists(request):
+    query, error = search_query(request)
+    if error:
+        return Response({'error': error}, status=400)
+    found, _ = cached_discogs(f'artist_search_{query_hash(query)}', lambda: fetch_discogs_artists(query))
+    saved = (Artist.objects.filter(name__icontains=query).exclude(discogs_id__in=[a['discogs_id'] for a in found])
+             .order_by('name')[:ARTIST_RESULTS_LIMIT])
+    return Response({'results': found + [
+        {'discogs_id': a.discogs_id, 'name': a.name, 'image_url': a.primary_image_url or None} for a in saved]})
+
+
+# ============================================================================
+# UTILITY VIEWS
+# ============================================================================
 
 @api_view(['GET'])
 @permission_classes([AllowAny])
