@@ -98,13 +98,18 @@ class Album(models.Model):
     discogs_genres = models.JSONField(default=list, blank=True, help_text="Original genres from Discogs")
     discogs_styles = models.JSONField(default=list, blank=True, help_text="Original styles from Discogs")
     
-    tracklist = models.JSONField(default=list, blank=True)
     credits = models.JSONField(default=list, blank=True)
     created_at = models.DateTimeField(default=timezone.now)
     updated_at = models.DateTimeField(auto_now=True)
 
     def __str__(self):
         return f"{self.artist} - {self.title}"
+
+    @property
+    def tracklist(self):
+        """The songs in the Discogs tracklist shape the API has always returned."""
+        return [{'position': s.position, 'title': s.title, 'duration': duration_text(s.duration_seconds),
+                 'artists': s.artists, 'extraartists': s.credits} for s in self.songs.all()]
 
     class Meta:
         indexes = [
@@ -142,11 +147,18 @@ def duration_seconds(text):
     return seconds
 
 
-def fill_songs(song_model, album):
-    """Upsert one song per tracklist entry, keyed on position so re-running keeps ids.
-    Takes the model class so the backfill migration can pass its historical model."""
-    for number, track in enumerate(album.tracklist or [], start=1):
-        song_model.objects.update_or_create(
+def duration_text(seconds):
+    if seconds is None:
+        return ''
+    minutes, seconds = divmod(seconds, 60)
+    hours, minutes = divmod(minutes, 60)
+    return f'{hours}:{minutes:02}:{seconds:02}' if hours else f'{minutes}:{seconds:02}'
+
+
+def fill_songs(album, tracklist):
+    """Upsert one song per tracklist entry, keyed on position so re-running keeps ids."""
+    for number, track in enumerate(tracklist, start=1):
+        Song.objects.update_or_create(
             album=album, position=track.get('position') or str(number),
             defaults={
                 'title': track.get('title', ''),

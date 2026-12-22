@@ -4,11 +4,18 @@ import time
 from typing import List, Dict, Optional, Any
 from django.conf import settings
 from django.core.cache import cache
+from django.utils import timezone
 from rest_framework.exceptions import APIException
+
+from music.models import duration_seconds, duration_text
+from warehouse import models as warehouse
+from warehouse.store import upsert_albums, upsert_artists, upsert_songs
+from warehouse.text import album_format
 
 logger = logging.getLogger(__name__)
 
 DISCOGS_CALLS_PER_MINUTE = 55
+JOB_CALLS_PER_MINUTE = 40
 
 
 # Discogs allows 60 calls in any rolling 60 seconds. Counting in 10-second buckets and summing
@@ -42,8 +49,8 @@ def discogs_budget_left():
     return discogs_calls_recent() <= DISCOGS_CALLS_PER_MINUTE
 
 
-def wait_for_discogs_budget(calls):
-    while discogs_calls_recent() + calls > DISCOGS_CALLS_PER_MINUTE:
+def wait_for_discogs_budget(calls, limit=DISCOGS_CALLS_PER_MINUTE):
+    while discogs_calls_recent() + calls > limit:
         time.sleep(1)
 
 
@@ -251,6 +258,8 @@ class ExternalMusicService:
                 'styles': data.get('styles', []),
                 'cover_image': '',
                 'discogs_id': discogs_id,
+                'main_release_id': master_data and master_data.get('main_release'),
+                'format': album_format({d for f in data.get('formats', []) for d in f.get('descriptions', [])}),
                 'label': self._clean_artist_name(data['labels'][0]['name']) if data.get('labels') else '',
                 'tracklist': tracklist,
                 'credits': credits
@@ -329,4 +338,75 @@ class ExternalMusicService:
             return None
         except Exception as e:
             logger.error(f"Error fetching artist details from Discogs: {str(e)}")
-            return None 
+            return None
+
+
+def album_details(discogs_id):
+    album = warehouse.Album.objects.filter(id=discogs_id, title__isnull=False).first()
+    if album is None:
+        details = ExternalMusicService().get_album_details(discogs_id)
+        # Only masters belong in the warehouse; an ID Discogs resolved as a release could collide with a master ID.
+        if details and details.get('main_release_id') and details.get('format'):
+            save_album(int(discogs_id), details)
+        return details
+    if not album.cover_url:
+        album.cover_url = fetch_cover(album.id)
+    return {
+        'title': album.title, 'artist': album.artist_name or '', 'artist_id': album.artist_id, 'year': album.year,
+        'genres': album.genres or [], 'styles': album.styles or [], 'cover_image': album.cover_url or '',
+        'discogs_id': discogs_id, 'label': album.label or '', 'credits': album.credits or [],
+        'tracklist': [{
+            'position': s.position, 'title': s.title or '', 'duration': duration_text(s.duration_seconds),
+            'artists': s.artists or [], 'extraartists': s.credits or [],
+        } for s in warehouse.Song.objects.filter(album_id=album.id).order_by('sort_order')],
+    }
+
+
+def save_album(album_id, details):
+    cover = {'cover_url': details['cover_image'], 'cover_checked_at': timezone.now()} if details['cover_image'] else {}
+    upsert_albums([{
+        'id': album_id, 'title': details['title'], 'year': details['year'] or None, 'artist_id': details['artist_id'],
+        'artist_name': details['artist'], 'main_release_id': details['main_release_id'], 'format': details['format'], 'genres': details['genres'],
+        'styles': details['styles'], 'label': details['label'], 'credits': details['credits'], **cover,
+    }])
+    upsert_songs({album_id: [{
+        'position': track['position'] or str(number), 'title': track['title'], 'sort_order': number,
+        'duration_seconds': duration_seconds(track['duration']), 'artists': track['artists'],
+        'credits': track['extraartists'],
+    } for number, track in enumerate(details['tracklist'], start=1)]})
+
+
+def fetch_cover(album_id):
+    if not discogs_budget_left():
+        return None
+    try:
+        response = requests.get(f'{settings.DISCOGS_API_URL}/masters/{album_id}', headers=discogs_headers(), timeout=(2, 4))
+        response.raise_for_status()
+        images = response.json().get('images') or []
+    except requests.RequestException as e:
+        logger.error(f'Discogs cover fetch failed: {e}')
+        return None
+    primary = [i for i in images if i.get('type') == 'primary'] or images
+    url = primary[0].get('uri') if primary else None
+    upsert_albums([{'id': album_id, 'cover_url': url, 'cover_checked_at': timezone.now()}])
+    return url
+
+
+def artist_details(discogs_id):
+    artist = warehouse.Artist.objects.filter(id=discogs_id, name__isnull=False).first()
+    if artist:
+        return {
+            'discogs_id': str(artist.id), 'name': ExternalMusicService()._clean_artist_name(artist.name),
+            'discogs_name': artist.name, 'real_name': artist.real_name or '', 'profile': artist.profile or '',
+            'primary_image_url': artist.image_url or '', 'name_variations': artist.name_variations or [],
+            'urls': artist.urls or [], 'members': artist.members or [],
+        }
+    details = ExternalMusicService().get_artist_details(discogs_id)
+    if details:
+        upsert_artists([{
+            'id': int(discogs_id), 'name': details.get('discogs_name'), 'real_name': details.get('real_name'),
+            'profile': details.get('profile'), 'name_variations': details.get('name_variations'),
+            'members': details.get('members'), 'urls': details.get('urls'),
+            'image_url': details.get('primary_image_url') or None, 'image_checked_at': timezone.now(),
+        }])
+    return details

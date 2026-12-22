@@ -122,7 +122,7 @@ class AlbumAdmin(admin.ModelAdmin):
             'classes': ('collapse',)
         }),
         ('Additional Data', {
-            'fields': ('tracklist', 'credits'),
+            'fields': ('credits',),
             'classes': ('collapse',)
         }),
         ('Statistics', {

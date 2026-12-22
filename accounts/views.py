@@ -9,7 +9,7 @@ from django.contrib.auth import authenticate, get_user_model
 from django.core.exceptions import ValidationError
 from django.core.validators import validate_email
 from django.db import IntegrityError, transaction
-from django.db.models import Case, Exists, IntegerField, OuterRef, Q, Value, When
+from django.db.models import Case, Exists, IntegerField, OuterRef, Q, Value, When, prefetch_related_objects
 from django.db.models.functions import Lower
 from django.shortcuts import get_object_or_404
 from rest_framework import status
@@ -399,7 +399,7 @@ def search_users(request):
 def favorite_albums(request):
     """Get or replace the user's favorite albums"""
     if request.method == "GET":
-        albums = request.user.favorite_albums.all()
+        albums = request.user.favorite_albums.prefetch_related("songs")
         return Response({"albums": AlbumSerializer(albums, many=True).data})
 
     discogs_ids = request.data.get("discogs_ids")
@@ -420,6 +420,7 @@ def favorite_albums(request):
             return field_error("discogs_ids", f"unknown album {discogs_id}")
         albums.append(album)
     request.user.favorite_albums.set(albums)
+    prefetch_related_objects(albums, "songs")
     return Response({"albums": AlbumSerializer(albums, many=True).data})
 
 

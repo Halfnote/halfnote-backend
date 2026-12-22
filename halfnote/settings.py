@@ -25,6 +25,7 @@ INSTALLED_APPS = [
     'django.contrib.sessions',
     'django.contrib.messages',
     'django.contrib.staticfiles',
+    'django.contrib.postgres',
     
     # Third party
     'rest_framework',
@@ -36,6 +37,7 @@ INSTALLED_APPS = [
     # Halfnote apps
     'accounts',
     'music',
+    'warehouse',
 ]
 
 # Custom User Model
@@ -152,7 +154,6 @@ REST_FRAMEWORK = {
     ],
     'DEFAULT_THROTTLE_RATES': {
         'search': '30/min',
-        'artist_search': '30/min',
     },
 }
 

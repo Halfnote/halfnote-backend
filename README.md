@@ -238,7 +238,7 @@ const searchResults = await fetch('/api/music/search/?q=Radiohead+OK+Computer', 
 })
 .then(res => res.json());
 
-// Returns array of albums from Discogs
+// Returns albums from our database, then the Discogs warehouse; Discogs only when both are empty
 // { discogs_id, title, artist, year, cover_image, formats }
 ```
 
@@ -1254,7 +1254,7 @@ For optimal performance in production, configure Redis Cloud:
 ### Music & Album Endpoints
 | Method | Endpoint | Description | Auth Required |
 |--------|----------|-------------|---------------|
-| GET | `/api/music/search/?q={query}&type={q\|artist}` | Search albums via Discogs | Yes |
+| GET | `/api/music/search/?q={query}&type={q\|artist}` | Search albums: our database, then the warehouse, then Discogs | Yes |
 | GET | `/api/music/albums/{discogs_id}/` | Get album details | Yes |
 | GET | `/api/music/artists/{discogs_id}/` | Get artist page | No |
 | POST / DELETE | `/api/music/artists/{discogs_id}/follow/` | Follow or unfollow an artist | Yes |

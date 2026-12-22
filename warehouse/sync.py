@@ -1,0 +1,102 @@
+import time
+from urllib.parse import quote
+
+import requests
+from django.db import transaction
+from django.utils import timezone
+
+from warehouse import covers, dump, store
+from warehouse.models import Album, SyncRun
+
+BATCH = 5000
+MAX_WAIT = 15 * 60
+STEPS = ['releases', 'masters', 'artists', 'covers']
+
+
+def fetch(name):
+    url = 'https://data.discogs.com/?download=' + quote(f'data/{name[8:12]}/{name}', safe='')
+    for attempt in range(2):
+        response = requests.get(url, headers={'User-Agent': 'HalfnoteApp/1.0'}, stream=True, timeout=60)
+        if response.status_code != 429 or attempt:
+            break
+        wait = response.headers.get('Retry-After', '')
+        time.sleep(min(int(wait) if wait.isdigit() else MAX_WAIT, MAX_WAIT))
+    # data.discogs.com rate-limits per IP, and Render shares outbound IPs; tomorrow's cron resumes from the saved batch.
+    if response.status_code in (404, 429):
+        return None
+    response.raise_for_status()
+    return response.raw
+
+
+def run(month):
+    state = SyncRun.objects.filter(dump_date=month).first()
+    if state and state.finished_at:
+        return
+    prefix = f'discogs_{month:%Y%m%d}_'
+    checksum = fetch(prefix + 'CHECKSUM.txt')
+    if checksum is None:
+        return
+    checksum.close()
+    state = state or SyncRun.objects.create(dump_date=month, step=STEPS[0], last_id=0, started_at=timezone.now())
+
+    for step in STEPS[STEPS.index(state.step):]:
+        if state.step != step:
+            state.step, state.last_id = step, 0
+            state.save()
+        if step == 'covers':
+            covers.run()
+        else:
+            stream = fetch(prefix + f'{step}.xml.gz')
+            if stream is None:
+                return
+            with stream:
+                _load(state, stream)
+    state.finished_at = timezone.now()
+    state.save()
+
+
+def _rows(step, stream):
+    if step == 'releases':
+        for el in dump.records(stream):
+            row = dump.release(el)
+            if row:
+                yield row[0]['main_release_id'], row
+        return
+    if step == 'masters':
+        keep, parse = set(Album.objects.values_list('id', flat=True)), dump.master
+    else:
+        keep, parse = set(Album.objects.exclude(artist_id=None).values_list('artist_id', flat=True)), dump.artist
+    for el in dump.records(stream):
+        row = parse(el)
+        if row['id'] in keep:
+            yield row['id'], row
+
+
+def _write(step, batch):
+    if step == 'releases':
+        store.upsert_albums([album for album, _ in batch])
+        store.upsert_songs({album['id']: songs for album, songs in batch})
+    elif step == 'masters':
+        store.upsert_albums(batch)
+    else:
+        store.upsert_artists(batch)
+
+
+def _load(state, stream):
+    batch = []
+    for id, row in _rows(state.step, stream):
+        if id <= state.last_id:
+            continue
+        batch.append(row)
+        if len(batch) >= BATCH:
+            _save(state, batch, id)
+            batch = []
+    if batch:
+        _save(state, batch, id)
+
+
+def _save(state, batch, last_id):
+    with transaction.atomic():
+        _write(state.step, batch)
+        state.last_id = last_id
+        state.save()
