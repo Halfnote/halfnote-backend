@@ -9,7 +9,6 @@ UNCHECKED = 'cover_checked_at IS NULL AND title IS NOT NULL'
 IN_SLICE = (
     'format IS NOT DISTINCT FROM %(format)s AND year IS NOT DISTINCT FROM %(year)s'
     " AND (%(genre)s = ANY(genres) OR %(genre)s IS NULL AND coalesce(genres, '{}') = '{}')"
-    ' AND (%(style)s IS NULL OR %(style)s = ANY(styles))'
 )
 
 
@@ -20,7 +19,7 @@ def run(limit=JOB_CALLS_PER_MINUTE):
         f'WHERE {UNCHECKED} ORDER BY 1, 2, 3'
     )
     for format, year, genre in groups:
-        _cover(discogs, {'format': format, 'year': year, 'genre': genre, 'style': None}, limit)
+        _cover(discogs, {'format': format, 'year': year, 'genre': genre}, limit)
 
 
 def _cover(discogs, s, limit):
@@ -35,13 +34,6 @@ def _cover(discogs, s, limit):
                 raise
             break
         _save(data['results'])
-        if page == 1 and data['pagination']['items'] > MAX_RESULTS and s['style'] is None:
-            for (style,) in _sql(
-                f'SELECT DISTINCT style FROM discogs.album, unnest(styles) style WHERE {UNCHECKED} AND {IN_SLICE} '
-                f'ORDER BY 1', s,
-            ):
-                _cover(discogs, {**s, 'style': style}, limit)
-            break
         pages = min(data['pagination']['pages'], MAX_RESULTS // 100)
         page += 1
     _sql(f'UPDATE discogs.album SET cover_checked_at = now() WHERE {UNCHECKED} AND {IN_SLICE}', s)
