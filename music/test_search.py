@@ -9,7 +9,7 @@ from django.utils import timezone
 from rest_framework.test import APIClient
 
 from music.models import Album, Artist, ArtistFollow, List, ListItem, ListLike, Review, ReviewLike, Song
-from music.search import KINDS
+from music.search import SEARCH_TYPES
 from warehouse.store import upsert_albums, upsert_artists, upsert_songs
 
 User = get_user_model()
@@ -313,8 +313,8 @@ class AllTabTests(SearchCase):
 
     def test_a_slow_type_is_reported_and_the_others_still_return(self):
         Album.objects.create(title='Love', artist='X', discogs_id='1')
-        slow = KINDS['songs']._replace(sources=slow_query)
-        with patch.dict('music.search.KINDS', songs=slow):
+        slow = SEARCH_TYPES['songs']._replace(build_querysets=slow_query)
+        with patch.dict('music.search.SEARCH_TYPES', songs=slow):
             body = self.get('love').json()
             songs = self.get('love', type='songs').json()
         self.assertEqual((body['errors'], body['counts']['songs'], body['sections']['songs']), (['songs'], None, []))
@@ -322,7 +322,7 @@ class AllTabTests(SearchCase):
         self.assertEqual((songs['errors'], songs['total'], songs['results']), (['songs'], None, []))
 
     def test_search_fails_when_every_type_fails(self):
-        with patch('music.search.TYPE_TIMEOUT', 'bad'):
+        with patch('music.search.QUERY_TIMEOUT', 'bad'):
             self.assertEqual(self.get('love').status_code, 500)
 
     def test_one_user_gets_120_searches_a_minute(self):
@@ -369,7 +369,7 @@ class DiscogsFallbackTests(SearchCase):
         self.discogs.assert_not_called()
 
     def test_discogs_is_not_called_after_a_timeout(self):
-        with patch.dict('music.search.KINDS', {n: KINDS[n]._replace(sources=slow_query)
+        with patch.dict('music.search.SEARCH_TYPES', {n: SEARCH_TYPES[n]._replace(build_querysets=slow_query)
                 for n in ('albums', 'artists')}):
             Album.objects.create(title='Love', artist='X', discogs_id='1')
             self.assertEqual(self.get('lorde').json()['errors'], ['albums', 'artists'])
