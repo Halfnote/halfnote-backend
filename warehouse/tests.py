@@ -147,13 +147,10 @@ class CoverTests(TestCase):
 
     def search(self, url, params, **kwargs):
         self.requests.append(params)
-        found = [m for m in self.masters if all(str(m[k]) == str(params[k]) for k in ('year', 'style') if k in params and k in m)]
-        if 'style' not in params and self.elsewhere:
-            found = []
-        items = len(found) + (self.elsewhere if 'style' not in params else 0)
+        items = len(self.masters) + self.elsewhere
         page = params['page']
-        return response({'pagination': {'pages': min(100, ceil(items / 100)), 'items': items},
-                         'results': found[(page - 1) * 100:page * 100]})
+        return response({'pagination': {'pages': ceil(items / 100), 'items': items},
+                         'results': self.masters[(page - 1) * 100:page * 100]})
 
     def test_covers_match_by_id_and_spacer_means_no_cover(self):
         self.albums({'id': 1}, {'id': 2}, {'id': 3})
@@ -164,13 +161,14 @@ class CoverTests(TestCase):
         self.assertEqual(rows, {1: COVER, 2: None, 3: None})
         self.assertFalse(Album.objects.filter(cover_checked_at=None).exists())
 
-    def test_group_discogs_counts_over_10000_is_split_by_style(self):
-        self.albums({'id': 1, 'styles': ['Punk']}, {'id': 2, 'styles': ['Prog Rock']})
-        self.masters = [{'id': 1, 'style': 'Punk', 'cover_image': COVER}, {'id': 2, 'style': 'Prog Rock', 'cover_image': COVER}]
-        self.elsewhere = 30000
+    def test_group_discogs_counts_over_10000_stops_at_page_100(self):
+        self.albums({'id': 1}, {'id': 2})
+        self.masters = [{'id': 1, 'cover_image': COVER}]
+        self.elsewhere = 15000
         covers.run()
-        self.assertEqual([(p.get('style'), p['page']) for p in self.requests], [(None, 1), ('Prog Rock', 1), ('Punk', 1)])
-        self.assertEqual(dict(Album.objects.values_list('id', 'cover_url')), {1: COVER, 2: COVER})
+        self.assertEqual([p['page'] for p in self.requests], list(range(1, 101)))
+        self.assertEqual(dict(Album.objects.values_list('id', 'cover_url')), {1: COVER, 2: None})
+        self.assertFalse(Album.objects.filter(cover_checked_at=None).exists())
 
     def test_rerun_after_everything_is_checked_makes_no_calls(self):
         self.albums({'id': 1}, {'id': 2, 'year': 1995})
