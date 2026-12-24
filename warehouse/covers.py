@@ -18,7 +18,8 @@ def run(limit=JOB_CALLS_PER_MINUTE):
         f'SELECT DISTINCT format, year, genre FROM discogs.album LEFT JOIN LATERAL unnest(genres) genre ON true '
         f'WHERE {UNCHECKED} ORDER BY 1, 2, 3'
     )
-    for format, year, genre in groups:
+    for i, (format, year, genre) in enumerate(groups, start=1):
+        print(f'covers: group {i}/{len(groups)} {format} {year} {genre}', flush=True)
         _cover(discogs, {'format': format, 'year': year, 'genre': genre}, limit)
 
 

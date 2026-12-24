@@ -23,6 +23,7 @@ def fetch(name):
         time.sleep(min(int(wait) if wait.isdigit() else MAX_WAIT, MAX_WAIT))
     # data.discogs.com rate-limits per IP, and Render shares outbound IPs; tomorrow's cron resumes from the saved batch.
     if response.status_code in (404, 429):
+        print(f'{name}: HTTP {response.status_code}, retrying on the next run', flush=True)
         return None
     response.raise_for_status()
     return response.raw
@@ -31,6 +32,7 @@ def fetch(name):
 def run(month):
     state = SyncRun.objects.filter(dump_date=month).first()
     if state and state.finished_at:
+        print(f'{month:%Y-%m} already finished', flush=True)
         return
     prefix = f'discogs_{month:%Y%m%d}_'
     checksum = fetch(prefix + 'CHECKSUM.txt')
@@ -43,6 +45,7 @@ def run(month):
         if state.step != step:
             state.step, state.last_id = step, 0
             state.save()
+        print(f'{step}: starting after id {state.last_id}', flush=True)
         if step == 'covers':
             covers.run()
         else:
@@ -53,6 +56,7 @@ def run(month):
                 _load(state, stream)
     state.finished_at = timezone.now()
     state.save()
+    print(f'{month:%Y-%m} finished', flush=True)
 
 
 def _rows(step, stream):
@@ -100,3 +104,4 @@ def _save(state, batch, last_id):
         _write(state.step, batch)
         state.last_id = last_id
         state.save()
+    print(f'{state.step}: saved {len(batch)} rows, last id {last_id}', flush=True)
