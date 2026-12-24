@@ -7,6 +7,7 @@ from django.contrib import admin
 from django.urls import path, include, re_path
 from django.conf import settings
 from django.conf.urls.static import static
+from music.search import discover_search
 from . import views
 
 urlpatterns = [
@@ -15,6 +16,7 @@ urlpatterns = [
 
     # API (with and without /api/ prefix for compatibility)
     path('api/', views.api_root, name='api-root'),
+    path('api/search/', discover_search, name='discover-search'),
     path('accounts/', include('accounts.urls')),
     path('music/', include('music.urls')),
     path('api/accounts/', include('accounts.urls')),

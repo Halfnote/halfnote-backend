@@ -154,6 +154,7 @@ REST_FRAMEWORK = {
     ],
     'DEFAULT_THROTTLE_RATES': {
         'search': '30/min',
+        'discover_search': '120/min',
     },
 }
 

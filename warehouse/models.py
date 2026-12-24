@@ -1,7 +1,16 @@
 from django.contrib.postgres.fields import ArrayField
-from django.contrib.postgres.indexes import GinIndex
+from django.contrib.postgres.indexes import GinIndex, OpClass
 from django.db import models
-from django.db.models.functions import Now
+from django.db.models.functions import Collate, Left, Now
+
+
+class Clean(models.Func):
+    template = r"lower(regexp_replace(normalize(%(expressions)s, NFKD), '[\u0300-\u036f]', '', 'g'))"
+    output_field = models.TextField()
+
+
+def sort_key(field):
+    return Collate(Left(Clean(field), 100), 'C')
 
 
 class Album(models.Model):
@@ -26,6 +35,7 @@ class Album(models.Model):
         indexes = [
             GinIndex(fields=['search_text'], opclasses=['gin_trgm_ops'], name='album_search_text_trgm'),
             models.Index(fields=['artist_id'], name='album_artist_id'),
+            models.Index(sort_key('title'), name='album_title_prefix'),
         ]
 
 
@@ -41,6 +51,10 @@ class Song(models.Model):
 
     class Meta:
         db_table = 'discogs"."song'
+        indexes = [
+            GinIndex(OpClass(Clean('title'), name='gin_trgm_ops'), name='song_title_trgm'),
+            models.Index(sort_key('title'), name='song_title_prefix'),
+        ]
 
 
 class Artist(models.Model):

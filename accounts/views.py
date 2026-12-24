@@ -371,13 +371,7 @@ def user_following(request, username):
     return Response(PersonSerializer(rows, many=True).data)
 
 
-@api_view(["GET"])
-@permission_classes([AllowAny])
-def search_users(request):
-    query = request.GET.get("q", "").strip()
-    if len(query) < 2:
-        return Response({"users": []})
-
+def ranked_people(query, request):
     matches = User.objects.filter(
         Q(username__istartswith=query)
         | Q(name__istartswith=query)
@@ -390,7 +384,17 @@ def search_users(request):
         default=3,
         output_field=IntegerField(),
     )
-    users = people(matches, request).annotate(rank=rank).order_by("rank", "username")[:20]
+    return people(matches, request).annotate(rank=rank).order_by("rank", "username")
+
+
+@api_view(["GET"])
+@permission_classes([AllowAny])
+def search_users(request):
+    query = request.GET.get("q", "").strip()
+    if len(query) < 2:
+        return Response({"users": []})
+
+    users = ranked_people(query, request)[:20]
     return Response({"users": PersonSerializer(users, many=True).data})
 
 

@@ -11,7 +11,13 @@ def album_format(descriptions):
     return next((f for f in ALBUM_FORMATS if f in descriptions), None)
 
 
+def clean_like_postgres(s):
+    return re.sub('[\u0300-\u036f]', '', unicodedata.normalize('NFKD', s).lower())
+
+
+def without_marks(s):
+    return ''.join(c for c in unicodedata.normalize('NFKD', s.lower()) if not unicodedata.combining(c))
+
+
 def clean(s):
-    s = re.sub(r'\s*\(\d+\)\s*$', '', s)
-    s = ''.join(c for c in unicodedata.normalize('NFKD', s.lower()) if not unicodedata.combining(c))
-    return ' '.join(s.split())
+    return ' '.join(without_marks(re.sub(r'\s*\(\d+\)\s*$', '', s)).split())

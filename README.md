@@ -1254,6 +1254,7 @@ For optimal performance in production, configure Redis Cloud:
 ### Music & Album Endpoints
 | Method | Endpoint | Description | Auth Required |
 |--------|----------|-------------|---------------|
+| GET | `/api/search/?q={query}&type={all\|albums\|songs\|artists\|reviews\|lists\|people}&filters=&year=&sort=&page=` | Discover search with counts, filters and sorting | Yes |
 | GET | `/api/music/search/?q={query}&type={q\|artist}` | Search albums: our database, then the warehouse, then Discogs | Yes |
 | GET | `/api/music/albums/{discogs_id}/` | Get album details | Yes |
 | GET | `/api/music/artists/{discogs_id}/` | Get artist page | No |
