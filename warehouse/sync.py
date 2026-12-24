@@ -1,7 +1,9 @@
+import io
 import time
 from urllib.parse import quote
 
 import requests
+import urllib3
 from django.db import connection, transaction
 from django.utils import timezone
 
@@ -10,13 +12,15 @@ from warehouse.models import Album, SyncRun
 
 BATCH = 5000
 MAX_WAIT = 15 * 60
+RECONNECTS = 5
+HEADERS = {'User-Agent': 'HalfnoteApp/1.0'}
 STEPS = ['releases', 'masters', 'artists', 'covers']
 
 
 def fetch(name):
     url = 'https://data.discogs.com/?download=' + quote(f'data/{name[8:12]}/{name}', safe='')
     for attempt in range(2):
-        response = requests.get(url, headers={'User-Agent': 'HalfnoteApp/1.0'}, stream=True, timeout=60)
+        response = requests.get(url, headers=HEADERS, stream=True, timeout=60)
         if response.status_code != 429 or attempt:
             break
         wait = response.headers.get('Retry-After', '')
@@ -26,7 +30,39 @@ def fetch(name):
         print(f'{name}: HTTP {response.status_code}, retrying on the next run', flush=True)
         return None
     response.raise_for_status()
-    return response.raw
+    return Download(url, response)
+
+
+class Download(io.RawIOBase):
+    def __init__(self, url, response):
+        self.url, self.response, self.pos = url, response, 0
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        for attempt in range(RECONNECTS + 1):
+            try:
+                if self.response is None:
+                    self.response = requests.get(self.url, headers={**HEADERS, 'Range': f'bytes={self.pos}-'},
+                                                 stream=True, timeout=60)
+                    if self.response.status_code != 206:
+                        raise requests.HTTPError(f'HTTP {self.response.status_code}')
+                n = self.response.raw.readinto(buffer)
+            except (urllib3.exceptions.HTTPError, requests.RequestException) as e:
+                if attempt == RECONNECTS:
+                    raise
+                print(f'download dropped at byte {self.pos} ({e}), reconnecting', flush=True)
+                self.response = None
+                time.sleep(30)
+                continue
+            self.pos += n
+            return n
+
+    def close(self):
+        if self.response is not None:
+            self.response.close()
+        super().close()
 
 
 def run(month):
