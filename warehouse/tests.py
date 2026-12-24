@@ -5,6 +5,7 @@ from math import ceil
 from pathlib import Path
 from unittest import mock
 
+from django.db import connection
 from django.db.models.functions import Now
 from django.test import SimpleTestCase, TestCase
 
@@ -52,6 +53,14 @@ class StoreTests(TestCase):
         store.upsert_songs({1: [song('A1', 'Only Shallow')]})
         self.assertEqual(list(Song.objects.order_by('album_id').values_list('album_id', 'position')),
                          [(1, 'A1'), (2, 'A1')])
+
+    def test_song_cleanup_stays_fast_when_the_batch_exceeds_work_mem(self):
+        songs = {album: [song(str(n), 'x') for n in range(20)] for album in range(1000)}
+        with connection.cursor() as c:
+            c.execute("SET LOCAL work_mem = '64kB'")
+            c.execute("SET LOCAL statement_timeout = '5s'")
+        store.upsert_songs(songs)
+        self.assertEqual(Song.objects.count(), 20000)
 
 
 def fake_fetch(month):

@@ -24,8 +24,9 @@ def upsert_songs(album_id_to_songs):
     with transaction.atomic(), connection.cursor() as c:
         _upsert('discogs.song', ['album_id', 'position'], rows, touch=False)
         c.execute(
-            'DELETE FROM discogs.song WHERE album_id = ANY(%s) AND (album_id, position) NOT IN '
-            '(SELECT * FROM unnest(%s::bigint[], %s::text[]))',
+            'DELETE FROM discogs.song s WHERE s.album_id = ANY(%s) AND NOT EXISTS '
+            '(SELECT 1 FROM unnest(%s::bigint[], %s::text[]) k(album_id, position) '
+            'WHERE k.album_id = s.album_id AND k.position = s.position)',
             [list(album_id_to_songs), [r['album_id'] for r in rows], [r['position'] for r in rows]],
         )
 
