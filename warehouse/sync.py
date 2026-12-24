@@ -2,7 +2,7 @@ import time
 from urllib.parse import quote
 
 import requests
-from django.db import transaction
+from django.db import connection, transaction
 from django.utils import timezone
 
 from warehouse import covers, dump, store
@@ -100,7 +100,8 @@ def _load(state, stream):
 
 
 def _save(state, batch, last_id):
-    with transaction.atomic():
+    with transaction.atomic(), connection.cursor() as c:
+        c.execute("SET LOCAL statement_timeout = '15min'")
         _write(state.step, batch)
         state.last_id = last_id
         state.save()
