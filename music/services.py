@@ -4,6 +4,7 @@ import time
 from typing import List, Dict, Optional, Any
 from django.conf import settings
 from django.core.cache import cache
+from django.db import transaction
 from django.utils import timezone
 from rest_framework.exceptions import APIException
 
@@ -362,6 +363,7 @@ def album_details(discogs_id):
     }
 
 
+@transaction.atomic(using=settings.WAREHOUSE_DB)
 def save_album(album_id, details):
     cover = {'cover_url': details['cover_image'], 'cover_checked_at': timezone.now()} if details['cover_image'] else {}
     upsert_albums([{
