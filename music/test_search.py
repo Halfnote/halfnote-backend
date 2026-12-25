@@ -95,6 +95,18 @@ class AlbumSearchTests(SearchCase):
         self.assertEqual(self.titles("pepper's"), everything)
         self.assertEqual(self.titles('Pepper’s'), everything)
 
+    def test_words_match_in_any_order_after_exact_phrases(self):
+        saved = Album.objects.create(title='Melodrama', artist='Lorde', discogs_id='1')
+        Review.objects.create(album=saved, user=self.me, rating=9)
+        upsert_albums([{'id': 2, 'title': 'Melodrama Tour', 'artist_name': 'Lorde'},
+                       {'id': 3, 'title': 'Lorde Melodrama Covers', 'artist_name': 'X'},
+                       {'id': 4, 'title': 'Pure Heroine', 'artist_name': 'Lorde'}])
+        found = ['Lorde Melodrama Covers', 'Melodrama', 'Melodrama Tour']
+        self.assertEqual(self.titles('lorde melodrama'), found)
+        self.assertCountEqual(self.titles('Lorde - Melodrama'), found)
+        self.assertEqual(self.get('lorde melodrama', type='reviews').json()['total'], 1)
+        self.assertEqual(self.titles('lorde nothing'), [])
+
     def test_marks_outside_latin_are_matched_in_both_sources(self):
         for title in ('がくせい', 'हिन्दी'):
             with self.subTest(title):

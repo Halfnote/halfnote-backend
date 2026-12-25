@@ -1,4 +1,5 @@
 import logging
+import string
 from contextlib import contextmanager
 from typing import Callable, NamedTuple
 
@@ -32,8 +33,9 @@ MIN_QUERY_LENGTH = 2
 MIN_CATALOG_QUERY_LENGTH = 3
 QUERY_TIMEOUT = '500ms'
 REVIEW_PREVIEW_LENGTH = 200
-SONG_STARTS_WITH_QUERY_RANK = 4
-SONG_CONTAINS_QUERY_RANK = 5
+EVERY_WORD_RANK = 4
+SONG_STARTS_WITH_QUERY_RANK = 5
+SONG_CONTAINS_QUERY_RANK = 6
 # Two calls can run one after the other, so neither may wait long.
 DISCOGS_ARTISTS_TIMEOUT_SECONDS = 4
 # The app rounds averages, so 7.5 is shown as an 8.
@@ -122,6 +124,19 @@ def title_and_artist(title, artist):
     return Concat(Clean(title), Value(' '), Clean(artist), output_field=TextField())
 
 
+def has_every_word(field, query):
+    """Matches the words in any order: "lorde melodrama" finds the text "melodrama lorde"."""
+    words = {word.strip(string.punctuation) for word in query.split()}
+    has_long_word = any(len(word) >= MIN_CATALOG_QUERY_LENGTH for word in words)
+    # The catalog's indexes can't find words shorter than 3 characters, so at least one must be longer.
+    if not has_long_word:
+        return Q(**{f'{field}__contains': query})
+    matches = Q()
+    for word in sorted(words):
+        matches &= Q(**{f'{field}__contains': word})
+    return matches
+
+
 def average_rating():
     rated = Review.objects.filter(rating__isnull=False)
     newer_by_same_user = rated.filter(
@@ -191,7 +206,7 @@ def album_querysets(search):
         .annotate(search_text=title_and_artist('title', 'artist'))
         .filter(
             matches_year(search.year),
-            Q(search_text__contains=search.query)
+            has_every_word('search_text', search.query)
             | Q(discogs_id__in=search.songs.starting_with_query | search.songs.containing_query))
         .annotate(
             artist_name=F('artist'),
@@ -201,6 +216,7 @@ def album_querysets(search):
             popularity=Count('reviews'),
             match_rank=Case(
                 When(search_text__contains=search.query, then=rank),
+                When(has_every_word('search_text', search.query), then=EVERY_WORD_RANK),
                 When(discogs_id__in=search.songs.starting_with_query, then=SONG_STARTS_WITH_QUERY_RANK),
                 default=SONG_CONTAINS_QUERY_RANK,
                 output_field=IntegerField())))
@@ -221,23 +237,26 @@ def album_querysets(search):
             sort_text=sort_key('title'),
             sort_artist=sort_key('artist_name'),
             popularity=Value(0)))
-    matches_title_or_artist = Q(search_text__contains=search.catalog_query)
-    by_title_or_artist = catalog.filter(matches_title_or_artist).annotate(match_rank=rank)
+    matches_phrase = Q(search_text__contains=search.catalog_query)
+    matches_every_word = has_every_word('search_text', search.catalog_query)
 
     def by_song(album_ids, song_rank):
         catalog_ids = [album_id for album_id in album_ids if album_id.isdecimal()]
         return (
             catalog
             .filter(id__in=catalog_ids)
-            .exclude(matches_title_or_artist)
+            .exclude(matches_every_word)
             .annotate(match_rank=Value(song_rank)))
 
     querysets = [
         saved,
-        by_title_or_artist,
+        catalog.filter(matches_phrase).annotate(match_rank=rank),
         by_song(search.songs.starting_with_query, SONG_STARTS_WITH_QUERY_RANK),
         by_song(search.songs.containing_query, SONG_CONTAINS_QUERY_RANK),
     ]
+    if matches_every_word != matches_phrase:
+        by_every_word = catalog.filter(matches_every_word).exclude(matches_phrase)
+        querysets.append(by_every_word.annotate(match_rank=Value(EVERY_WORD_RANK)))
     return [albums.values(*columns) for albums in querysets]
 
 
@@ -309,7 +328,7 @@ def review_querysets(search):
         Review.objects
         .select_related('user', 'album')
         .annotate(album_text=title_and_artist('album__title', 'album__artist'), headline_text=Clean('headline'))
-        .filter(Q(album_text__contains=search.query) | Q(headline_text__contains=search.query))
+        .filter(has_every_word('album_text', search.query) | Q(headline_text__contains=search.query))
         .annotate(
             sort_title=sort_key('album__title'),
             sort_artist=sort_key('album__artist'),
