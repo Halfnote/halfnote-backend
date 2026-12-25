@@ -9,7 +9,7 @@ from django.db import connections, transaction
 from django.utils import timezone
 
 from warehouse import covers, dump, store
-from warehouse.models import Album, SyncRun
+from warehouse.models import Album, Artist, SyncRun
 
 BATCH = 5000
 MAX_WAIT = 15 * 60
@@ -96,21 +96,38 @@ def run(month):
     print(f'{month:%Y-%m} finished', flush=True)
 
 
-def _rows(step, stream):
+def _missing_rows(step, stream):
     if step == 'releases':
-        for el in dump.records(stream):
-            row = dump.release(el)
-            if row:
-                yield row[0]['main_release_id'], row
+        yield from _missing_releases(stream)
         return
     if step == 'masters':
-        keep, parse = set(Album.objects.values_list('id', flat=True)), dump.master
+        missing_ids, parse = _ids(Album.objects.filter(title=None)), dump.master
     else:
-        keep, parse = set(Album.objects.exclude(artist_id=None).values_list('artist_id', flat=True)), dump.artist
+        missing_ids, parse = _missing_artist_ids(), dump.artist
     for el in dump.records(stream):
         row = parse(el)
-        if row['id'] in keep:
+        if row['id'] in missing_ids:
             yield row['id'], row
+
+
+def _missing_releases(stream):
+    saved_album_ids = _ids(Album.objects.exclude(main_release_id=None))
+    for el in dump.records(stream):
+        release = dump.release(el)
+        if release is None:
+            continue
+        album, _ = release
+        if album['id'] not in saved_album_ids:
+            yield album['main_release_id'], release
+
+
+def _missing_artist_ids():
+    credited_artist_ids = _ids(Album.objects.exclude(artist_id=None), 'artist_id')
+    return credited_artist_ids - _ids(Artist.objects.exclude(name=None))
+
+
+def _ids(rows, column='id'):
+    return set(rows.values_list(column, flat=True))
 
 
 def _write(step, batch):
@@ -125,7 +142,7 @@ def _write(step, batch):
 
 def _load(state, stream):
     batch = []
-    for id, row in _rows(state.step, stream):
+    for id, row in _missing_rows(state.step, stream):
         if id <= state.last_id:
             continue
         batch.append(row)

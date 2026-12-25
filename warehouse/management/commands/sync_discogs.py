@@ -5,7 +5,7 @@ from warehouse import sync
 
 
 class Command(BaseCommand):
-    help = "Load this month's Discogs dump into the discogs schema, resuming where the last run stopped."
+    help = "Add albums and artists we don't have yet from this month's Discogs dump, resuming where the last run stopped."
 
     def handle(self, *args, **options):
         sync.run(timezone.now().date().replace(day=1))
