@@ -7,7 +7,7 @@ from unittest import mock
 
 from django.db import connection
 from django.db.models.functions import Now
-from django.test import SimpleTestCase, TestCase
+from django.test import SimpleTestCase, TestCase, TransactionTestCase
 
 import xml.etree.ElementTree as ET
 
@@ -142,6 +142,22 @@ class SyncTests(TestCase):
         written = [r['id'] for c in albums.call_args_list for r in c.args[0] if 'main_release_id' in r]
         self.assertEqual(sorted(written), sorted(KEPT - {169944, 267770}))
         self.assertIsNotNone(SyncRun.objects.get().finished_at)
+
+
+class DroppedConnectionTests(TransactionTestCase):
+    def test_run_survives_a_connection_dropped_while_reading(self):
+        read_records = dump.records
+
+        def drop_connection_then_read(stream):
+            connection.connection.close()
+            yield from read_records(stream)
+
+        with mock.patch('warehouse.dump.records', drop_connection_then_read):
+            run(DEC)
+            run(JAN)
+
+        self.assertEqual(set(Album.objects.values_list('id', flat=True)), KEPT)
+        self.assertEqual(SyncRun.objects.exclude(finished_at=None).count(), 2)
 
 
 class DumpTests(SimpleTestCase):

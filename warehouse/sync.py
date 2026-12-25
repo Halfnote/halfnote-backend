@@ -82,6 +82,7 @@ def run(month):
     for step in STEPS[STEPS.index(state.step):]:
         if state.step != step:
             state.step, state.last_id = step, 0
+            _close_idle_connection()
             state.save()
         print(f'{step}: starting after id {state.last_id}', flush=True)
         if step == 'covers':
@@ -161,7 +162,15 @@ def _load(state, stream):
         _save(state, batch, id)
 
 
+def _close_idle_connection():
+    # Hours can pass between saves while a file is read, long enough for the network to drop the connection.
+    connection = connections[settings.WAREHOUSE_DB]
+    if not connection.in_atomic_block:
+        connection.close()
+
+
 def _save(state, batch, last_id):
+    _close_idle_connection()
     with transaction.atomic(using=settings.WAREHOUSE_DB), connections[settings.WAREHOUSE_DB].cursor() as c:
         c.execute("SET LOCAL statement_timeout = '15min'")
         _write(state.step, batch)
