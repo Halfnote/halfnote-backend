@@ -12,6 +12,7 @@ from warehouse import covers, dump, store
 from warehouse.models import Album, Artist, SyncRun
 
 BATCH = 5000
+LOG_EVERY = 1_000_000
 MAX_WAIT = 15 * 60
 RECONNECTS = 5
 HEADERS = {'User-Agent': 'HalfnoteApp/1.0'}
@@ -104,7 +105,7 @@ def _missing_rows(step, stream):
         missing_ids, parse = _ids(Album.objects.filter(title=None)), dump.master
     else:
         missing_ids, parse = _missing_artist_ids(), dump.artist
-    for el in dump.records(stream):
+    for el in _records(step, stream):
         row = parse(el)
         if row['id'] in missing_ids:
             yield row['id'], row
@@ -112,13 +113,20 @@ def _missing_rows(step, stream):
 
 def _missing_releases(stream):
     saved_album_ids = _ids(Album.objects.exclude(main_release_id=None))
-    for el in dump.records(stream):
+    for el in _records('releases', stream):
         release = dump.release(el)
         if release is None:
             continue
         album, _ = release
         if album['id'] not in saved_album_ids:
             yield album['main_release_id'], release
+
+
+def _records(step, stream):
+    for count, el in enumerate(dump.records(stream), start=1):
+        if count % LOG_EVERY == 0:
+            print(f'{step}: read {count:,} records', flush=True)
+        yield el
 
 
 def _missing_artist_ids():

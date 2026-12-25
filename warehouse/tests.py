@@ -103,15 +103,23 @@ class SyncTests(TestCase):
         Song.objects.filter(album_id=missing_album.id).delete()
         Artist.objects.filter(id=missing_album.artist_id).delete()
         Album.objects.update(title='Saved in December')
+        Artist.objects.update(name='Saved in December')
+        saved_artist_count = Artist.objects.count()
+        nameless_artist = Artist.objects.first()
+        Artist.objects.filter(id=nameless_artist.id).update(name=None)
+        unfinished_album = Album.objects.exclude(id=missing_album.id).first()
+        Album.objects.filter(id=unfinished_album.id).update(main_release_id=None)
 
         with mock.patch('warehouse.store.upsert_songs', wraps=store.upsert_songs) as upsert_songs:
             run(JAN)
 
-        self.assertEqual(set(upsert_songs.call_args.args[0]), {missing_album.id})
+        self.assertEqual(set(upsert_songs.call_args.args[0]), {missing_album.id, unfinished_album.id})
         self.assertEqual(Album.objects.get(id=missing_album.id).title, missing_album.title)
         self.assertEqual(Song.objects.filter(album_id=missing_album.id).count(), song_count)
         self.assertTrue(Artist.objects.filter(id=missing_album.artist_id).exists())
         self.assertEqual(Album.objects.filter(title='Saved in December').count(), len(KEPT) - 1)
+        self.assertIsNotNone(Artist.objects.get(id=nameless_artist.id).name)
+        self.assertEqual(Artist.objects.filter(name='Saved in December').count(), saved_artist_count - 1)
 
     def test_interrupted_run_resumes_after_last_finished_batch(self):
         real, calls = store.upsert_songs, []
