@@ -267,6 +267,11 @@ class NewAlbumsTests(TestCase):
         self.assertEqual([(search['year'], search['page']) for search in self.searches],
                          [(2027, 1), (2026, 1), (2026, 2), (2026, 3)])
 
+        self.searches.clear()
+        self.today = datetime(2027, 2, 1, tzinfo=timezone.utc)
+        self.add_new_albums()
+        self.assertEqual([(search['year'], search['page']) for search in self.searches], [(2027, 1)])
+
     def test_failed_search_fails_the_command(self):
         with mock.patch('music.services.requests.get', side_effect=requests.Timeout), \
                 self.assertRaises(requests.Timeout):
