@@ -397,10 +397,18 @@ class DiscogsFallbackTests(SearchCase):
         self.assertEqual((albums['total'], albums['counts']['albums'], len(albums['results'])), (2, 2, 2))
         self.assertEqual(self.discogs.call_count, 2)
 
-    def test_discogs_is_called_only_for_the_type_that_is_empty_and_shown(self):
+    def test_all_asks_discogs_only_when_no_album_or_artist_matches(self):
         upsert_artists([{'id': 5, 'name': 'Lorde', 'image_url': None}])
+        self.person('melodrama')
         self.get('lorde')
-        self.assertEqual(self.discogs.call_count, 1)
+        self.discogs.assert_not_called()
+        self.get('melodrama')
+        self.assertEqual(self.discogs.call_count, 2)
+
+    def test_an_open_tab_asks_discogs_when_only_that_type_is_empty(self):
+        upsert_artists([{'id': 5, 'name': 'Lorde', 'image_url': None}])
+        self.assertEqual(self.titles('lorde'), ['Melodrama', 'Rare'])
+        self.get('lorde', type='artists')
         self.get('nobody', type='people')
         self.assertEqual(self.discogs.call_count, 1)
 

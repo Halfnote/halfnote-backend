@@ -495,14 +495,17 @@ def discogs_artists(query):
 DISCOGS_SEARCHES = {'albums': discogs_albums, 'artists': discogs_artists}
 
 
-def search_discogs(type_name, search):
-    can_ask_discogs = (
-        type_name in DISCOGS_SEARCHES
-        and search.can_use_catalog
-        and search.page == 1
-        and not search.is_filtered)
+def types_to_ask_discogs(search, results):
+    can_ask_discogs = search.can_use_catalog and search.page == 1 and not search.is_filtered
     if not can_ask_discogs:
-        return TypeResult(0, 0, [])
+        return []
+    # The Discogs budget is shared by every user, so the All tab asks only when it has no albums and no artists.
+    types = [type_name for type_name in DISCOGS_SEARCHES if search.type in (ALL_TYPES, type_name)]
+    has_no_matches = all(results[type_name].match_count == 0 for type_name in types)
+    return types if has_no_matches else []
+
+
+def search_discogs(type_name, search):
     try:
         rows = DISCOGS_SEARCHES[type_name](search.typed.lower())
     except Exception:
@@ -569,9 +572,9 @@ def discover_search(request):
         if result.match_count == 0 and is_missing_song_matches:
             failed_types.append(type_name)
             result = TypeResult(None, None, [])
-        if is_visible and result.match_count == 0:
-            result = search_discogs(type_name, search)
         results[type_name] = result
+    for type_name in types_to_ask_discogs(search, results):
+        results[type_name] = search_discogs(type_name, search)
 
     if len(failed_types) == len(SEARCH_TYPES):
         return Response({'error': 'Search failed'}, status=500)
