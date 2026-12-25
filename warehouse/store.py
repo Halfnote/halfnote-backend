@@ -1,4 +1,5 @@
-from django.db import connection, transaction
+from django.conf import settings
+from django.db import connections, transaction
 from psycopg2.extras import Json, execute_values
 
 from warehouse.text import clean
@@ -21,14 +22,16 @@ def upsert_artists(rows):
 
 def upsert_songs(album_id_to_songs):
     rows = [{'album_id': album_id, **s} for album_id, songs in album_id_to_songs.items() for s in songs]
-    with transaction.atomic(), connection.cursor() as c:
+    with transaction.atomic(using=settings.WAREHOUSE_DB), connections[settings.WAREHOUSE_DB].cursor() as c:
         _upsert('discogs.song', ['album_id', 'position'], rows, touch=False)
-        c.execute(
-            'DELETE FROM discogs.song s WHERE s.album_id = ANY(%s) AND NOT EXISTS '
-            '(SELECT 1 FROM unnest(%s::bigint[], %s::text[]) k(album_id, position) '
-            'WHERE k.album_id = s.album_id AND k.position = s.position)',
-            [list(album_id_to_songs), [r['album_id'] for r in rows], [r['position'] for r in rows]],
-        )
+        # Dev's login to the shared catalog has no DELETE permission.
+        if settings.WAREHOUSE_DB == 'default':
+            c.execute(
+                'DELETE FROM discogs.song s WHERE s.album_id = ANY(%s) AND NOT EXISTS '
+                '(SELECT 1 FROM unnest(%s::bigint[], %s::text[]) k(album_id, position) '
+                'WHERE k.album_id = s.album_id AND k.position = s.position)',
+                [list(album_id_to_songs), [r['album_id'] for r in rows], [r['position'] for r in rows]],
+            )
 
 
 def _upsert(table, key, rows, touch):
@@ -45,5 +48,5 @@ def _upsert(table, key, rows, touch):
         f'WHERE ({", ".join("t." + c for c in fields)}) IS DISTINCT FROM ({", ".join("excluded." + c for c in fields)})'
     )
     values = [tuple(Json(r[c]) if c in JSON_COLUMNS and r[c] is not None else r[c] for c in cols) for r in rows]
-    with connection.cursor() as c:
+    with connections[settings.WAREHOUSE_DB].cursor() as c:
         execute_values(c.cursor, sql, values, page_size=len(rows))
