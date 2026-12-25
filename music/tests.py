@@ -178,8 +178,8 @@ class AlbumArtistPhotoTests(TestCase):
 
 def discogs_label_response(endpoint, params=None):
     if endpoint.startswith('masters/'):
-        return {'main_release': 1}
-    return {'title': 'Gang Signs & Prayer', 'artists': [{'name': 'Stormzy'}], 'labels': [{'name': 'Merky Records (2)'}]}
+        return {'main_release': 1, 'title': 'Gang Signs & Prayer', 'artists': [{'name': 'Stormzy'}]}
+    return {'labels': [{'name': 'Merky Records (2)'}]}
 
 
 def discogs_error(code):
@@ -1472,10 +1472,12 @@ class WarehouseAlbumTests(TestCase):
 
     def test_discogs_result_is_saved_to_the_warehouse_for_the_next_lookup(self):
         records = {
-            'masters/777': {'main_release': 9},
+            'masters/777': {
+                'main_release': 9, 'title': 'OK Computer', 'year': 1997, 'artists': [{'id': 42, 'name': 'Radiohead'}],
+                'genres': ['Rock'], 'styles': ['Alternative Rock']},
             'releases/9': {
-                'title': 'OK Computer', 'year': 1997, 'artists': [{'id': 42, 'name': 'Radiohead'}],
-                'genres': ['Rock'], 'styles': ['Alternative Rock'], 'labels': [{'name': 'Parlophone'}],
+                'title': 'OK Computer (Reissue)', 'year': 2016, 'artists': [{'id': 43, 'name': 'Radio Head'}],
+                'genres': ['Pop'], 'styles': ['Ballad'], 'labels': [{'name': 'Parlophone'}],
                 'tracklist': [{'position': '1', 'title': 'Airbag', 'duration': '4:44'}],
                 'extraartists': [{'name': 'Nigel Godrich', 'role': 'Producer', 'id': 7}],
                 'images': [{'type': 'primary', 'uri': 'https://example.com/ok.jpg'}],
@@ -1494,12 +1496,15 @@ class WarehouseAlbumTests(TestCase):
             self.assertEqual(again[key], first[key], key)
         self.assertEqual((again['cover_url'], again['artist_rel']['profile']), ('https://example.com/ok.jpg', 'Band'))
         self.assertEqual(WarehouseAlbum.objects.values_list('main_release_id', 'format').get(id=777), (9, 'Album'))
+        self.assertEqual(
+            WarehouseAlbum.objects.values_list('title', 'year', 'artist_id', 'artist_name', 'genres', 'styles').get(id=777),
+            ('OK Computer', 1997, 42, 'Radiohead', ['Rock'], ['Alternative Rock']))
 
     def test_single_from_discogs_is_not_saved_to_the_warehouse(self):
         records = {
-            'masters/778': {'main_release': 10},
-            'releases/10': {'title': 'Creep', 'year': 1992, 'artists': [{'id': 42, 'name': 'Radiohead'}],
-                            'formats': [{'name': 'CD', 'descriptions': ['Single']}]},
+            'masters/778': {
+                'main_release': 10, 'title': 'Creep', 'year': 1992, 'artists': [{'id': 42, 'name': 'Radiohead'}]},
+            'releases/10': {'formats': [{'name': 'CD', 'descriptions': ['Single']}]},
             'artists/42': {'name': 'Radiohead'},
         }
         with patch.object(ExternalMusicService, '_make_request', side_effect=lambda endpoint, params=None: records[endpoint]):
