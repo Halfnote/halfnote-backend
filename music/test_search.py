@@ -189,10 +189,20 @@ class SongTitleSearchTests(SearchCase):
     def test_two_characters_only_search_saved_songs(self):
         self.assertEqual(self.titles('gr'), ['Melodrama'])
 
+    def test_songs_that_start_with_the_query_come_first(self):
+        upsert_albums([{'id': 5, 'title': 'A', 'artist_name': 'X'}, {'id': 6, 'title': 'B', 'artist_name': 'X'}])
+        upsert_songs({5: [track('1', 'Say Hello')], 6: [track('1', 'Hello')]})
+        self.assertEqual(self.titles('hello'), ['B', 'A'])
+
+    def test_a_slow_song_search_is_not_reported_as_no_albums(self):
+        with patch('music.search.album_ids_by_song', slow_song_search):
+            body = self.get('nothing matches this', type='albums').json()
+        self.assertEqual((body['counts']['albums'], body['total'], body['errors']), (None, None, ['albums']))
+        self.discogs.assert_not_called()
+
     def test_a_slow_song_search_keeps_the_title_matches(self):
-        with patch('music.search.song_querysets', slow_query):
+        with patch('music.search.album_ids_by_song', slow_song_search):
             body = self.get('green', type='albums').json()
-            self.get('nothing matches this', type='albums')
         self.assertEqual([a['title'] for a in body['results']], ['Evergreen'])
         self.assertEqual((body['total'], body['counts']['albums'], body['errors']), (1, 1, []))
         self.discogs.assert_not_called()
@@ -313,6 +323,10 @@ class PeopleSearchTests(SearchCase):
         row = self.get('lola', type='people').json()['results'][0]
         self.assertEqual({k: row[k] for k in ('username', 'display_name', 'is_following', 'bio')},
                          {'username': 'lola', 'display_name': 'lola', 'is_following': False, 'bio': 'hi'})
+
+
+def slow_song_search(search):
+    list(*slow_query(search))
 
 
 def slow_query(search):
