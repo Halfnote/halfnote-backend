@@ -4,7 +4,9 @@ Music review platform inspired by Letterboxd
 """
 
 import os
+import sys
 from pathlib import Path
+import dj_database_url
 from dotenv import load_dotenv
 from datetime import timedelta
 
@@ -90,6 +92,14 @@ DATABASES = {
         'PORT': os.getenv('DB_PORT', '5432'),
     }
 }
+
+# Optional separate database for the discogs schema, so local dev can share the production catalog.
+# Ignored under `manage.py test`, which would otherwise create and drop a test database on that server.
+WAREHOUSE_DB = 'default'
+if os.getenv('WAREHOUSE_DATABASE_URL') and 'test' not in sys.argv:
+    WAREHOUSE_DB = 'warehouse'
+    DATABASES['warehouse'] = dj_database_url.parse(os.environ['WAREHOUSE_DATABASE_URL'])
+DATABASE_ROUTERS = ['warehouse.router.WarehouseRouter']
 
 # Cache Configuration (Redis with Database fallback)
 REDIS_URL = os.getenv('REDIS_URL')
