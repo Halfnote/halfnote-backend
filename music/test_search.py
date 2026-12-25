@@ -90,9 +90,7 @@ class AlbumSearchTests(SearchCase):
                 Album.objects.all().delete()
                 Album.objects.create(title=title, artist='X', discogs_id='1')
                 upsert_albums([{'id': 2, 'title': title, 'artist_name': 'Y'}])
-                upsert_songs({2: [track('1', title)]})
                 self.assertEqual(self.titles(title), [title, title])
-                self.assertEqual(self.titles(title, type='songs'), [title])
 
     def test_percent_and_underscore_match_literally(self):
         Album.objects.create(title='100% Pure', artist='X', discogs_id='1')
@@ -114,10 +112,14 @@ class AlbumSearchTests(SearchCase):
         self.assertEqual(self.titles('love', filters='rated_8'), ['Love A'])
         self.assertEqual(self.titles('love', filters='friends_reviewed'), ['Love B'])
         self.assertEqual(self.titles('love', filters='rated_8,friends_reviewed'), [])
+        Review.objects.create(album=loved, user=friend, rating=7)
+        self.assertEqual(self.titles('love', filters='rated_8'), ['Love A'])
+        Review.objects.create(album=loved, user=self.me, rating=7)
+        self.assertEqual(self.titles('love', filters='rated_8'), [])
         self.assertEqual(self.titles('love', year='current'), ['Love A', 'Love C'])
         self.assertEqual(self.titles('love', year='before'), ['Love B'])
-        body = self.get('love', type='albums', filters='rated_8').json()
-        self.assertEqual((body['counts']['albums'], body['total']), (4, 1))
+        body = self.get('love', type='albums', filters='friends_reviewed').json()
+        self.assertEqual((body['counts']['albums'], body['total']), (4, 2))
 
     def test_sorts(self):
         a = Album.objects.create(title='Love Z', artist='X', year=1990, discogs_id='1')
@@ -140,7 +142,7 @@ class AlbumSearchTests(SearchCase):
         self.assertEqual(self.titles('love')[0], 'Love')
 
     def test_params_that_do_not_fit_the_type_are_rejected(self):
-        for params in ({'type': 'labels'}, {'type': 'albums', 'sort': 'hot'}, {'type': 'albums', 'filters': 'following'},
+        for params in ({'type': 'labels'}, {'type': 'songs'}, {'type': 'albums', 'sort': 'hot'}, {'type': 'albums', 'filters': 'following'},
                        {'type': 'albums', 'year': '1999'}, {'type': 'artists', 'year': 'current'},
                        {'type': 'people', 'sort': 'newest'}, {'type': 'albums', 'page': '0'}, {'type': 'albums', 'page': 'x'},
                        {'type': 'albums', 'page': '51'}, {'filters': 'rated_8'}, {'year': 'current'}, {'sort': 'az'}, {'page': '2'}):
@@ -152,32 +154,48 @@ def track(position, title):
     return {'position': position, 'title': title, 'sort_order': 1, 'duration_seconds': None, 'artists': [], 'credits': []}
 
 
-class SongSearchTests(SearchCase):
+class SongTitleSearchTests(SearchCase):
     def setUp(self):
         super().setUp()
-        self.year = timezone.now().year
-        saved = Album.objects.create(title='Melodrama', artist='Lorde', year=2017, discogs_id='1', cover_url='https://x/m.jpg')
-        Song.objects.create(album=saved, position='A1', title='Green Light', sort_order=1)
-        upsert_albums([{'id': 1, 'title': 'Melodrama', 'artist_name': 'Lorde', 'year': 2017, 'cover_url': None},
-                       {'id': 2, 'title': 'Blur', 'artist_name': 'Blur', 'year': self.year, 'cover_url': None}])
+        self.now = timezone.now()
+        self.saved = Album.objects.create(title='Melodrama', artist='Lorde', year=2017, discogs_id='1')
+        Song.objects.create(album=self.saved, position='A1', title='Green Light', sort_order=1)
+        Song.objects.create(album=self.saved, position='A2', title='Green Light (Reprise)', sort_order=2)
+        upsert_albums([{'id': 1, 'title': 'Melodrama', 'artist_name': 'Lorde', 'year': 2017},
+                       {'id': 2, 'title': 'Blur', 'artist_name': 'Blur', 'year': self.now.year},
+                       {'id': 4, 'title': 'Evergreen', 'artist_name': 'X', 'year': 2000}])
         upsert_albums([{'id': 3, 'main_release_id': 9}])
-        upsert_songs({1: [track('A1', 'Green Light')], 2: [track('B1', 'Déjà Green')], 3: [track('1', 'Green Untitled Album')]})
+        upsert_songs({1: [track('A1', 'Green Light')], 2: [track('B1', 'Déjà Green')],
+                      3: [track('1', 'Green Untitled Album')], 4: [track('1', 'Green')]})
 
-    def test_saved_and_catalog_songs_come_back_with_their_album(self):
-        body = self.get('green', type='songs').json()
-        self.assertEqual(body['results'], [
-            {'title': 'Green Light', 'artist': 'Lorde', 'position': 'A1',
-             'album': {'discogs_id': '1', 'title': 'Melodrama', 'cover_url': 'https://x/m.jpg'}},
-            {'title': 'Déjà Green', 'artist': 'Blur', 'position': 'B1',
-             'album': {'discogs_id': '2', 'title': 'Blur', 'cover_url': None}}])
-        self.assertEqual((body['total'], body['counts']['songs']), (2, 2))
-        self.assertEqual(self.titles('deja', type='songs'), ['Déjà Green'])
+    def test_a_song_finds_its_album_once_after_title_matches(self):
+        Review.objects.create(album=self.saved, user=self.me, rating=9)
+        body = self.get('green', type='albums').json()
+        self.assertEqual([a['title'] for a in body['results']], ['Evergreen', 'Melodrama', 'Blur'])
+        self.assertEqual((body['total'], body['counts']['albums']), (3, 3))
+        self.assertEqual(self.titles('deja'), ['Blur'])
+        self.discogs.assert_not_called()
 
-    def test_year_and_sorts(self):
-        self.assertEqual(self.titles('green', type='songs', year='current'), ['Déjà Green'])
-        self.assertEqual(self.titles('green', type='songs', year='before'), ['Green Light'])
-        self.assertEqual(self.titles('green', type='songs', sort='newest'), ['Déjà Green', 'Green Light'])
-        self.assertEqual(self.titles('green', type='songs', sort='az'), ['Déjà Green', 'Green Light'])
+    def test_filters_and_sorts_include_song_matches(self):
+        friend = self.person('friend')
+        self.me.following.add(friend)
+        self.assertEqual(self.titles('green', filters='rated_8'), [])
+        Review.objects.create(album=self.saved, user=friend, rating=8)
+        self.assertEqual(self.titles('green', filters='rated_8,friends_reviewed'), ['Melodrama'])
+        self.assertEqual(self.titles('green', year='current'), ['Blur'])
+        self.assertEqual(self.titles('green', year='before'), ['Evergreen', 'Melodrama'])
+        self.assertEqual(self.titles('green', sort='az'), ['Blur', 'Evergreen', 'Melodrama'])
+
+    def test_two_characters_only_search_saved_songs(self):
+        self.assertEqual(self.titles('gr'), ['Melodrama'])
+
+    def test_a_slow_song_search_keeps_the_title_matches(self):
+        with patch('music.search.song_querysets', slow_query):
+            body = self.get('green', type='albums').json()
+            self.get('nothing matches this', type='albums')
+        self.assertEqual([a['title'] for a in body['results']], ['Evergreen'])
+        self.assertEqual((body['total'], body['counts']['albums'], body['errors']), (1, 1, []))
+        self.discogs.assert_not_called()
 
 
 class ArtistSearchTests(SearchCase):
@@ -308,18 +326,18 @@ class AllTabTests(SearchCase):
         body = self.get('love').json()
         self.assertEqual([a['title'] for a in body['sections']['albums']], ['Love 1', 'Love 2', 'Love 3'])
         self.assertEqual([p['username'] for p in body['sections']['people']], ['lovely'])
-        self.assertEqual(body['counts'], {'albums': 5, 'songs': 0, 'artists': 0, 'reviews': 0, 'lists': 0, 'people': 1})
+        self.assertEqual(body['counts'], {'albums': 5, 'artists': 0, 'reviews': 0, 'lists': 0, 'people': 1})
         self.assertEqual((body['errors'], sorted(body['sections'])), ([], sorted(body['counts'])))
 
     def test_a_slow_type_is_reported_and_the_others_still_return(self):
         Album.objects.create(title='Love', artist='X', discogs_id='1')
-        slow = SEARCH_TYPES['songs']._replace(build_querysets=slow_query)
-        with patch.dict('music.search.SEARCH_TYPES', songs=slow):
+        slow = SEARCH_TYPES['reviews']._replace(build_querysets=slow_query)
+        with patch.dict('music.search.SEARCH_TYPES', reviews=slow):
             body = self.get('love').json()
-            songs = self.get('love', type='songs').json()
-        self.assertEqual((body['errors'], body['counts']['songs'], body['sections']['songs']), (['songs'], None, []))
+            reviews = self.get('love', type='reviews').json()
+        self.assertEqual((body['errors'], body['counts']['reviews'], body['sections']['reviews']), (['reviews'], None, []))
         self.assertEqual((body['counts']['albums'], len(body['sections']['albums'])), (1, 1))
-        self.assertEqual((songs['errors'], songs['total'], songs['results']), (['songs'], None, []))
+        self.assertEqual((reviews['errors'], reviews['total'], reviews['results']), (['reviews'], None, []))
 
     def test_search_fails_when_every_type_fails(self):
         with patch('music.search.QUERY_TIMEOUT', 'bad'):
@@ -358,7 +376,7 @@ class DiscogsFallbackTests(SearchCase):
         upsert_artists([{'id': 5, 'name': 'Lorde', 'image_url': None}])
         self.get('lorde')
         self.assertEqual(self.discogs.call_count, 1)
-        self.get('nobody', type='songs')
+        self.get('nobody', type='people')
         self.assertEqual(self.discogs.call_count, 1)
 
     def test_discogs_is_not_called_for_short_filtered_or_later_page_searches(self):

@@ -1,4 +1,5 @@
 import logging
+from contextlib import contextmanager
 from typing import Callable, NamedTuple
 
 from django.db import DatabaseError, connection, transaction
@@ -31,6 +32,9 @@ MIN_QUERY_LENGTH = 2
 MIN_CATALOG_QUERY_LENGTH = 3
 QUERY_TIMEOUT = '500ms'
 REVIEW_PREVIEW_LENGTH = 200
+SONG_MATCH_RANK = 4
+# The app rounds averages, so 7.5 is shown as an 8.
+MIN_AVERAGE_SHOWN_AS_8 = 7.5
 
 
 class DiscoverSearchThrottle(UserRateThrottle):
@@ -45,6 +49,8 @@ class Search(NamedTuple):
     year: str
     sort: str
     page: int
+    song_album_ids: frozenset = frozenset()
+    is_song_search_complete: bool = True
 
     @property
     def user(self):
@@ -128,6 +134,42 @@ def is_saved(model, catalog_id):
     return Exists(model.objects.filter(discogs_id=Cast(OuterRef(catalog_id), TextField())))
 
 
+@contextmanager
+def time_limited_queries():
+    with transaction.atomic(), connection.cursor() as cursor:
+        cursor.execute('SET LOCAL statement_timeout = %s', [QUERY_TIMEOUT])
+        # Otherwise the capped catalog matches can differ between requests, so pages repeat or skip rows.
+        cursor.execute('SET LOCAL synchronize_seqscans = off')
+        yield
+
+
+def song_querysets(search):
+    saved_songs = Song.objects.annotate(search_text=Clean('title')).filter(search_text__contains=search.query)
+    querysets = [saved_songs.values_list('album__discogs_id', flat=True)]
+    if search.can_use_catalog:
+        songs = warehouse.Song.objects.annotate(search_text=Clean('title'), sort_text=sort_key('title'))
+        starting_with_query = songs.filter(sort_text__startswith=search.query).order_by('sort_text')
+        containing_query = songs.filter(search_text__contains=search.query)
+        querysets += [
+            starting_with_query.values_list('album_id', flat=True)[:MAX_RESULTS],
+            containing_query.values_list('album_id', flat=True)[:MAX_RESULTS],
+        ]
+    return querysets
+
+
+def with_song_matches(search):
+    album_ids = set()
+    is_complete = True
+    try:
+        with time_limited_queries():
+            for songs in song_querysets(search):
+                album_ids.update(str(album_id) for album_id in songs)
+    except DatabaseError:
+        logger.exception('Song search failed')
+        is_complete = False
+    return search._replace(song_album_ids=frozenset(album_ids), is_song_search_complete=is_complete)
+
+
 def album_querysets(search):
     columns = ['discogs_id', 'title', 'artist_name', 'year', 'cover_url', 'rating', 'sort_text', 'popularity', 'match_rank']
     rank = match_rank(search.query, 'sort_text', 'sort_artist')
@@ -135,16 +177,21 @@ def album_querysets(search):
     saved = (
         Album.objects
         .annotate(search_text=title_and_artist('title', 'artist'))
-        .filter(matches_year(search.year), search_text__contains=search.query)
+        .filter(
+            matches_year(search.year),
+            Q(search_text__contains=search.query) | Q(discogs_id__in=search.song_album_ids))
         .annotate(
             artist_name=F('artist'),
             rating=average_rating(),
             sort_text=sort_key('title'),
             sort_artist=sort_key('artist'),
             popularity=Count('reviews'),
-            match_rank=rank))
+            match_rank=Case(
+                When(search_text__contains=search.query, then=rank),
+                default=SONG_MATCH_RANK,
+                output_field=IntegerField())))
     if 'rated_8' in search.filters:
-        saved = saved.filter(rating__gte=8)
+        saved = saved.filter(rating__gte=MIN_AVERAGE_SHOWN_AS_8)
     if 'friends_reviewed' in search.filters:
         saved = saved.filter(Exists(Review.objects.filter(by_followed_users(search.user), album=OuterRef('pk'))))
     if search.filters or not search.can_use_catalog:
@@ -152,16 +199,22 @@ def album_querysets(search):
 
     catalog = (
         warehouse.Album.objects
-        .filter(matches_year(search.year), search_text__contains=search.catalog_query, title__isnull=False)
+        .filter(matches_year(search.year), title__isnull=False)
         .exclude(is_saved(Album, 'id'))
         .annotate(
             discogs_id=Cast('id', TextField()),
             rating=Value(None, FloatField()),
             sort_text=sort_key('title'),
             sort_artist=sort_key('artist_name'),
-            popularity=Value(0),
-            match_rank=rank))
-    return [saved.values(*columns), catalog.values(*columns)]
+            popularity=Value(0)))
+    matches_title_or_artist = Q(search_text__contains=search.catalog_query)
+    by_title_or_artist = catalog.filter(matches_title_or_artist).annotate(match_rank=rank)
+    by_song = (
+        catalog
+        .filter(id__in=[album_id for album_id in search.song_album_ids if album_id.isdecimal()])
+        .exclude(matches_title_or_artist)
+        .annotate(match_rank=Value(SONG_MATCH_RANK)))
+    return [albums.values(*columns) for albums in (saved, by_title_or_artist, by_song)]
 
 
 def album_rows(albums):
@@ -173,60 +226,6 @@ def album_rows(albums):
         'cover_url': album['cover_url'] or None,
         'average_rating': album['rating'],
     } for album in albums]
-
-
-def song_querysets(search):
-    columns = ['album_discogs_id', 'position', 'title', 'album_year', 'sort_text', 'popularity', 'match_rank']
-    rank = match_rank(search.query, 'sort_text')
-
-    saved = (
-        Song.objects
-        .annotate(search_text=Clean('title'), year=F('album__year'))
-        .filter(matches_year(search.year), search_text__contains=search.query)
-        .annotate(
-            album_discogs_id=F('album__discogs_id'),
-            album_year=F('album__year'),
-            sort_text=sort_key('title'),
-            popularity=Count('album__reviews'),
-            match_rank=rank))
-    if not search.can_use_catalog:
-        return [saved.values(*columns)]
-
-    catalog_album = warehouse.Album.objects.filter(
-        matches_year(search.year), id=OuterRef('album_id'), title__isnull=False)
-    catalog = (
-        warehouse.Song.objects
-        .annotate(search_text=Clean('title'))
-        .filter(Exists(catalog_album), search_text__contains=search.query)
-        .exclude(is_saved(Album, 'album_id'))
-        .annotate(
-            album_discogs_id=Cast('album_id', TextField()),
-            album_year=Subquery(catalog_album.values('year')),
-            sort_text=sort_key('title'),
-            popularity=Value(0),
-            match_rank=rank))
-    return [saved.values(*columns), catalog.values(*columns)]
-
-
-def song_rows(songs):
-    album_ids = {song['album_discogs_id'] for song in songs}
-    albums = {
-        str(album.id): (album.title, album.artist_name, album.cover_url)
-        for album in warehouse.Album.objects.filter(id__in=album_ids)}
-    albums |= {
-        album.discogs_id: (album.title, album.artist, album.cover_url)
-        for album in Album.objects.filter(discogs_id__in=album_ids)}
-
-    rows = []
-    for song in songs:
-        album_title, artist, cover_url = albums[song['album_discogs_id']]
-        rows.append({
-            'title': song['title'],
-            'artist': artist,
-            'position': song['position'],
-            'album': {'discogs_id': song['album_discogs_id'], 'title': album_title, 'cover_url': cover_url or None},
-        })
-    return rows
 
 
 def artist_querysets(search):
@@ -375,15 +374,6 @@ SEARCH_TYPES = {
             'newest': [F('year').desc(nulls_last=True), 'sort_text', 'discogs_id'],
             'az': ['sort_text', 'discogs_id'],
         }),
-    'songs': SearchType(
-        song_querysets,
-        song_rows,
-        has_year=True,
-        sorts={
-            'best': ['match_rank', '-popularity', 'sort_text', 'album_discogs_id', 'position'],
-            'newest': [F('album_year').desc(nulls_last=True), 'sort_text', 'album_discogs_id', 'position'],
-            'az': ['sort_text', 'album_discogs_id', 'position'],
-        }),
     'artists': SearchType(
         artist_querysets,
         artist_rows,
@@ -437,10 +427,7 @@ def fetch_page(search_type, search):
 
 
 def search_database(search_type, search, is_visible):
-    with transaction.atomic(), connection.cursor() as cursor:
-        cursor.execute('SET LOCAL statement_timeout = %s', [QUERY_TIMEOUT])
-        # Otherwise the capped catalog matches can differ between requests, so pages repeat or skip rows.
-        cursor.execute('SET LOCAL synchronize_seqscans = off')
+    with time_limited_queries():
         match_count = count_matches(search_type.build_querysets(search.without_filters()))
         if not is_visible:
             return TypeResult(match_count, match_count, [])
@@ -485,8 +472,10 @@ DISCOGS_SEARCHES = {'albums': discogs_albums, 'artists': discogs_artists}
 
 
 def search_discogs(type_name, search):
+    has_searched_everything = type_name != 'albums' or search.is_song_search_complete
     can_ask_discogs = (
         type_name in DISCOGS_SEARCHES
+        and has_searched_everything
         and search.can_use_catalog
         and search.page == 1
         and not search.is_filtered)
@@ -542,7 +531,7 @@ def read_search(request):
 @api_view(['GET'])
 @throttle_classes([DiscoverSearchThrottle])
 def discover_search(request):
-    search = read_search(request)
+    search = with_song_matches(read_search(request))
     results = {}
     failed_types = []
     for type_name, search_type in SEARCH_TYPES.items():
