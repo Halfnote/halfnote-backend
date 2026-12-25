@@ -216,9 +216,8 @@ class NewAlbumsTests(TestCase):
         return response(record)
 
     def add_to_discogs(self, album_id, track_title='Loomer', album_type='Album'):
-        self.discogs_records[f'masters/{album_id}'] = {'main_release': album_id * 10}
+        self.discogs_records[f'masters/{album_id}'] = {'main_release': album_id * 10, 'title': 'Loveless'}
         self.discogs_records[f'releases/{album_id * 10}'] = {
-            'title': 'Loveless',
             'formats': [{'descriptions': [album_type]}],
             'tracklist': [{'position': 'A1', 'title': track_title}],
         }
