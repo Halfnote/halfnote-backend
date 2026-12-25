@@ -4,7 +4,8 @@ from urllib.parse import quote
 
 import requests
 import urllib3
-from django.db import connection, transaction
+from django.conf import settings
+from django.db import connections, transaction
 from django.utils import timezone
 
 from warehouse import covers, dump, store
@@ -136,7 +137,7 @@ def _load(state, stream):
 
 
 def _save(state, batch, last_id):
-    with transaction.atomic(), connection.cursor() as c:
+    with transaction.atomic(using=settings.WAREHOUSE_DB), connections[settings.WAREHOUSE_DB].cursor() as c:
         c.execute("SET LOCAL statement_timeout = '15min'")
         _write(state.step, batch)
         state.last_id = last_id

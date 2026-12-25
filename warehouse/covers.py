@@ -1,5 +1,6 @@
 import requests
-from django.db import connection
+from django.conf import settings
+from django.db import connections
 
 from music.services import JOB_CALLS_PER_MINUTE, ExternalMusicService, wait_for_discogs_budget
 
@@ -50,6 +51,6 @@ def _save(results):
 
 
 def _sql(sql, params=None):
-    with connection.cursor() as c:
+    with connections[settings.WAREHOUSE_DB].cursor() as c:
         c.execute(sql, params)
         return c.fetchall() if c.description else None
