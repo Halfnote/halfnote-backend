@@ -9,9 +9,10 @@ from django.db import connections, transaction
 from django.utils import timezone
 
 from warehouse import covers, dump, store
-from warehouse.models import Album, SyncRun
+from warehouse.models import Album, Artist, SyncRun
 
 BATCH = 5000
+LOG_EVERY = 1_000_000
 MAX_WAIT = 15 * 60
 RECONNECTS = 5
 HEADERS = {'User-Agent': 'HalfnoteApp/1.0'}
@@ -81,6 +82,7 @@ def run(month):
     for step in STEPS[STEPS.index(state.step):]:
         if state.step != step:
             state.step, state.last_id = step, 0
+            _close_idle_connection()
             state.save()
         print(f'{step}: starting after id {state.last_id}', flush=True)
         if step == 'covers':
@@ -96,21 +98,45 @@ def run(month):
     print(f'{month:%Y-%m} finished', flush=True)
 
 
-def _rows(step, stream):
+def _missing_rows(step, stream):
     if step == 'releases':
-        for el in dump.records(stream):
-            row = dump.release(el)
-            if row:
-                yield row[0]['main_release_id'], row
+        yield from _missing_releases(stream)
         return
     if step == 'masters':
-        keep, parse = set(Album.objects.values_list('id', flat=True)), dump.master
+        missing_ids, parse = _ids(Album.objects.filter(title=None)), dump.master
     else:
-        keep, parse = set(Album.objects.exclude(artist_id=None).values_list('artist_id', flat=True)), dump.artist
-    for el in dump.records(stream):
+        missing_ids, parse = _missing_artist_ids(), dump.artist
+    for el in _records(step, stream):
         row = parse(el)
-        if row['id'] in keep:
+        if row['id'] in missing_ids:
             yield row['id'], row
+
+
+def _missing_releases(stream):
+    saved_album_ids = _ids(Album.objects.exclude(main_release_id=None))
+    for el in _records('releases', stream):
+        release = dump.release(el)
+        if release is None:
+            continue
+        album, _ = release
+        if album['id'] not in saved_album_ids:
+            yield album['main_release_id'], release
+
+
+def _records(step, stream):
+    for count, el in enumerate(dump.records(stream), start=1):
+        if count % LOG_EVERY == 0:
+            print(f'{step}: read {count:,} records', flush=True)
+        yield el
+
+
+def _missing_artist_ids():
+    credited_artist_ids = _ids(Album.objects.exclude(artist_id=None), 'artist_id')
+    return credited_artist_ids - _ids(Artist.objects.exclude(name=None))
+
+
+def _ids(rows, column='id'):
+    return set(rows.values_list(column, flat=True))
 
 
 def _write(step, batch):
@@ -125,7 +151,7 @@ def _write(step, batch):
 
 def _load(state, stream):
     batch = []
-    for id, row in _rows(state.step, stream):
+    for id, row in _missing_rows(state.step, stream):
         if id <= state.last_id:
             continue
         batch.append(row)
@@ -136,7 +162,15 @@ def _load(state, stream):
         _save(state, batch, id)
 
 
+def _close_idle_connection():
+    # Hours can pass between saves while a file is read, long enough for the network to drop the connection.
+    connection = connections[settings.WAREHOUSE_DB]
+    if not connection.in_atomic_block:
+        connection.close()
+
+
 def _save(state, batch, last_id):
+    _close_idle_connection()
     with transaction.atomic(using=settings.WAREHOUSE_DB), connections[settings.WAREHOUSE_DB].cursor() as c:
         c.execute("SET LOCAL statement_timeout = '15min'")
         _write(state.step, batch)

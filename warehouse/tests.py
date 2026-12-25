@@ -9,15 +9,16 @@ import requests
 from django.core.management import CommandError, call_command
 from django.db import connection
 from django.db.models.functions import Now
-from django.test import SimpleTestCase, TestCase
+from django.test import SimpleTestCase, TestCase, TransactionTestCase
 
 import xml.etree.ElementTree as ET
 
 from warehouse import covers, dump, store, sync
-from warehouse.models import Album, Song, SyncRun
+from warehouse.models import Album, Artist, Song, SyncRun
 
 FIXTURES = Path(__file__).parent / 'fixtures'
 DEC = date(2026, 12, 1)
+JAN = date(2027, 1, 1)
 OLD = datetime(2000, 1, 1, tzinfo=timezone.utc)
 KEPT = {169944, 267770, 324986, 15165, 55259, 1160774}
 COVER = 'https://i.discogs.com/cover.jpg'
@@ -96,6 +97,32 @@ class SyncTests(TestCase):
         fetch.assert_not_called()
         fill_covers.assert_not_called()
 
+    def test_next_month_adds_missing_albums_and_leaves_saved_ones_alone(self):
+        run(DEC)
+        missing_album = Album.objects.get(id=169944)
+        song_count = Song.objects.filter(album_id=missing_album.id).count()
+        Album.objects.filter(id=missing_album.id).delete()
+        Song.objects.filter(album_id=missing_album.id).delete()
+        Artist.objects.filter(id=missing_album.artist_id).delete()
+        Album.objects.update(title='Saved in December')
+        Artist.objects.update(name='Saved in December')
+        saved_artist_count = Artist.objects.count()
+        nameless_artist = Artist.objects.first()
+        Artist.objects.filter(id=nameless_artist.id).update(name=None)
+        unfinished_album = Album.objects.exclude(id=missing_album.id).first()
+        Album.objects.filter(id=unfinished_album.id).update(main_release_id=None)
+
+        with mock.patch('warehouse.store.upsert_songs', wraps=store.upsert_songs) as upsert_songs:
+            run(JAN)
+
+        self.assertEqual(set(upsert_songs.call_args.args[0]), {missing_album.id, unfinished_album.id})
+        self.assertEqual(Album.objects.get(id=missing_album.id).title, missing_album.title)
+        self.assertEqual(Song.objects.filter(album_id=missing_album.id).count(), song_count)
+        self.assertTrue(Artist.objects.filter(id=missing_album.artist_id).exists())
+        self.assertEqual(Album.objects.filter(title='Saved in December').count(), len(KEPT) - 1)
+        self.assertIsNotNone(Artist.objects.get(id=nameless_artist.id).name)
+        self.assertEqual(Artist.objects.filter(name='Saved in December').count(), saved_artist_count - 1)
+
     def test_interrupted_run_resumes_after_last_finished_batch(self):
         real, calls = store.upsert_songs, []
 
@@ -117,6 +144,22 @@ class SyncTests(TestCase):
         written = [r['id'] for c in albums.call_args_list for r in c.args[0] if 'main_release_id' in r]
         self.assertEqual(sorted(written), sorted(KEPT - {169944, 267770}))
         self.assertIsNotNone(SyncRun.objects.get().finished_at)
+
+
+class DroppedConnectionTests(TransactionTestCase):
+    def test_run_survives_a_connection_dropped_while_reading(self):
+        read_records = dump.records
+
+        def drop_connection_then_read(stream):
+            connection.connection.close()
+            yield from read_records(stream)
+
+        with mock.patch('warehouse.dump.records', drop_connection_then_read):
+            run(DEC)
+            run(JAN)
+
+        self.assertEqual(set(Album.objects.values_list('id', flat=True)), KEPT)
+        self.assertEqual(SyncRun.objects.exclude(finished_at=None).count(), 2)
 
 
 class DumpTests(SimpleTestCase):
