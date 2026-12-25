@@ -84,6 +84,17 @@ class AlbumSearchTests(SearchCase):
         Album.objects.create(title='Hits (1975)', artist='X', discogs_id='1')
         self.assertEqual(self.titles('(1975)'), ['Hits (1975)'])
 
+    def test_curly_and_straight_apostrophes_match_in_both_sources(self):
+        Album.objects.create(title="Pepper's", artist='X', discogs_id='1')
+        Album.objects.create(title='Pepper’s Ghost', artist='X', discogs_id='2')
+        upsert_albums([{'id': 3, 'title': "Pepper's Lane", 'artist_name': 'X'},
+                       {'id': 4, 'title': 'Pepper’s Moon', 'artist_name': 'X'},
+                       {'id': 5, 'title': 'Songs', 'artist_name': 'X'}])
+        upsert_songs({5: [track('1', 'Pepper’s Song')]})
+        everything = ["Pepper's", 'Pepper’s Ghost', "Pepper's Lane", 'Pepper’s Moon', 'Songs']
+        self.assertEqual(self.titles("pepper's"), everything)
+        self.assertEqual(self.titles('Pepper’s'), everything)
+
     def test_marks_outside_latin_are_matched_in_both_sources(self):
         for title in ('がくせい', 'हिन्दी'):
             with self.subTest(title):

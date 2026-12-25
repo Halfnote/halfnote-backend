@@ -5,7 +5,7 @@ from django.db.models.functions import Collate, Left, Now
 
 
 class Clean(models.Func):
-    template = r"lower(regexp_replace(normalize(%(expressions)s, NFKD), '[\u0300-\u036f]', '', 'g'))"
+    template = r"lower(regexp_replace(normalize(translate(%(expressions)s, '‘’', ''''''), NFKD), '[\u0300-\u036f]', '', 'g'))"
     output_field = models.TextField()
 
 

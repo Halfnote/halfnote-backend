@@ -11,6 +11,12 @@ def drop_index(name):
     return migrations.RunSQL(sql, sql)
 
 
+def straighten_apostrophes(table):
+    return migrations.RunSQL(
+        f"UPDATE discogs.{table} SET search_text = translate(search_text, '‘’', '''''') WHERE search_text ~ '[‘’]'",
+        migrations.RunSQL.noop)
+
+
 class Migration(migrations.Migration):
 
     atomic = False
@@ -21,6 +27,8 @@ class Migration(migrations.Migration):
 
     operations = [
         migrations.RunSQL('SET statement_timeout = 0', 'SET statement_timeout = 0'),
+        straighten_apostrophes('album'),
+        straighten_apostrophes('artist'),
         drop_index('album_title_prefix'),
         AddIndexConcurrently(
             model_name='album',

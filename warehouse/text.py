@@ -11,12 +11,16 @@ def album_format(descriptions):
     return next((f for f in ALBUM_FORMATS if f in descriptions), None)
 
 
+def with_straight_apostrophes(s):
+    return re.sub('[‘’]', "'", s)
+
+
 def clean_like_postgres(s):
-    return re.sub('[\u0300-\u036f]', '', unicodedata.normalize('NFKD', s).lower())
+    return re.sub('[\u0300-\u036f]', '', unicodedata.normalize('NFKD', with_straight_apostrophes(s)).lower())
 
 
 def without_marks(s):
-    return ''.join(c for c in unicodedata.normalize('NFKD', s.lower()) if not unicodedata.combining(c))
+    return ''.join(c for c in unicodedata.normalize('NFKD', with_straight_apostrophes(s).lower()) if not unicodedata.combining(c))
 
 
 def clean(s):
