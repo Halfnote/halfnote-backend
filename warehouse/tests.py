@@ -40,7 +40,7 @@ class SongTitleIndexTests(TestCase):
         self.assertEqual([s.title for s in songs], ['Déjà Vu'])
         with connection.cursor() as cursor:
             cursor.execute('SET LOCAL enable_seqscan = off')
-        self.assertIn('song_title_prefix', songs.explain())
+        self.assertRegex(songs.explain(), r'song_title_prefix[\s\S]*Index Cond')
 
 
 class StoreTests(TestCase):
