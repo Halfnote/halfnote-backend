@@ -4,7 +4,7 @@ from unittest.mock import patch
 from django.contrib.auth import get_user_model
 from django.core.cache import cache
 from django.db.models import Func, TextField
-from django.test import TestCase
+from django.test import TestCase, override_settings
 from django.utils import timezone
 from rest_framework.test import APIClient
 
@@ -263,6 +263,14 @@ class SharedCatalogSearchTests(SearchCase):
                         self.assertEqual(one_database['errors'], [])
 
 
+    def test_types_without_catalog_rows_work_while_the_catalog_is_unreachable(self):
+        with override_settings(WAREHOUSE_DB='unreachable'):
+            for type_name in ('reviews', 'lists', 'people'):
+                with self.subTest(type_name):
+                    body = self.get('love', type=type_name).json()
+                    self.assertEqual((body['total'], body['errors']), (0, []))
+
+
 class ArtistSearchTests(SearchCase):
     def setUp(self):
         super().setUp()
@@ -415,6 +423,20 @@ class AllTabTests(SearchCase):
     def test_one_user_gets_120_searches_a_minute(self):
         codes = [self.get('x' * 101).status_code for _ in range(121)]
         self.assertEqual(codes[-2:], [400, 429])
+
+
+class OneTypeSearchTests(SearchCase):
+    def test_only_the_shown_type_is_searched(self):
+        for shown_type in SEARCH_TYPES:
+            with self.subTest(shown_type):
+                body = self.get('love', type=shown_type).json()
+                self.assertEqual((body['counts'], body['errors']), ({shown_type: 0}, []))
+
+    def test_songs_are_looked_up_only_for_albums(self):
+        for type_name, lookup_count in {'albums': 1, 'artists': 0, 'reviews': 0, 'lists': 0, 'people': 0}.items():
+            with self.subTest(type_name), patch('music.search.album_ids_by_song', return_value=(set(), set())) as song_lookup:
+                self.get('love', type=type_name)
+                self.assertEqual(song_lookup.call_count, lookup_count)
 
 
 class DiscogsFallbackTests(SearchCase):

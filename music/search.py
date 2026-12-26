@@ -102,6 +102,7 @@ class SearchType(NamedTuple):
     sorts: dict
     filters: set = frozenset()
     has_year: bool = False
+    uses_catalog: bool = False
 
 
 class TypeResult(NamedTuple):
@@ -166,9 +167,9 @@ def is_saved(model, catalog_id):
 
 
 @contextmanager
-def time_limited_queries():
+def time_limited_queries(uses_catalog):
     with time_limited_database(DEFAULT_DB_ALIAS, QUERY_TIMEOUT):
-        if is_shared_catalog():
+        if uses_catalog and is_shared_catalog():
             with time_limited_database(settings.WAREHOUSE_DB, SHARED_CATALOG_QUERY_TIMEOUT):
                 yield
         else:
@@ -204,7 +205,7 @@ def album_ids_by_song(search):
 
 def search_songs(search):
     try:
-        with time_limited_queries():
+        with time_limited_queries(uses_catalog=True):
             starting_with_query, containing_query = album_ids_by_song(search)
     except DatabaseError:
         logger.exception('Song search failed')
@@ -423,6 +424,7 @@ SEARCH_TYPES = {
         album_rows,
         filters={'rated_8', 'friends_reviewed'},
         has_year=True,
+        uses_catalog=True,
         sorts={
             'best': ['match_rank', '-popularity', 'sort_text', 'discogs_id'],
             'rating': [HIGHEST_RATED, 'sort_text', 'discogs_id'],
@@ -433,6 +435,7 @@ SEARCH_TYPES = {
         artist_querysets,
         artist_rows,
         filters={'following'},
+        uses_catalog=True,
         sorts={
             'best': ['match_rank', '-popularity', 'sort_text', 'discogs_id'],
             'az': ['sort_text', 'discogs_id'],
@@ -512,11 +515,9 @@ def sort_rows(rows, sort_fields):
     return rows
 
 
-def search_database(search_type, search, is_visible):
-    with time_limited_queries():
+def search_database(search_type, search):
+    with time_limited_queries(search_type.uses_catalog):
         match_count = count_matches(search_type.build_querysets(search.without_filters()))
-        if not is_visible:
-            return TypeResult(match_count, match_count, [])
         filtered_count = match_count
         if search.is_filtered:
             filtered_count = count_matches(search_type.build_querysets(search))
@@ -619,13 +620,14 @@ def read_search(request):
 @throttle_classes([DiscoverSearchThrottle])
 def discover_search(request):
     search = read_search(request)
-    search = search._replace(songs=search_songs(search))
+    shown_types = list(SEARCH_TYPES) if search.type == ALL_TYPES else [search.type]
+    if 'albums' in shown_types:
+        search = search._replace(songs=search_songs(search))
     results = {}
     failed_types = []
-    for type_name, search_type in SEARCH_TYPES.items():
-        is_visible = search.type in (ALL_TYPES, type_name)
+    for type_name in shown_types:
         try:
-            result = search_database(search_type, search, is_visible)
+            result = search_database(SEARCH_TYPES[type_name], search)
         except DatabaseError:
             logger.exception(f'Search failed for {type_name}')
             failed_types.append(type_name)
