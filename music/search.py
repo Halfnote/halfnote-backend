@@ -6,7 +6,7 @@ from typing import Callable, NamedTuple
 from django.db import DatabaseError, connection, transaction
 from django.db.models import (
     Avg, Case, Count, Exists, F, FloatField, IntegerField, OuterRef, Q, Subquery, TextField, Value, When)
-from django.db.models.functions import Cast, Coalesce, Concat, Left, Lower, NullIf
+from django.db.models.functions import Cast, Coalesce, Concat, Lower, NullIf
 from django.utils import timezone
 from rest_framework.decorators import api_view, throttle_classes
 from rest_framework.exceptions import ValidationError
@@ -331,7 +331,6 @@ def review_querysets(search):
             sort_headline=sort_key('headline'),
             popularity=Count('likes'),
             match_rank=match_rank(search.query, 'sort_title', 'sort_artist', 'sort_headline'),
-            body_preview=Left('body', REVIEW_PREVIEW_LENGTH),
             is_following=Exists(search.user.following.filter(pk=OuterRef('user')))))
     if 'from_friends' in search.filters:
         reviews = reviews.filter(is_following=True)
@@ -358,7 +357,7 @@ def review_rows(reviews):
         },
         'rating': review.rating,
         'headline': review.headline,
-        'body': review.body_preview,
+        'body': review.body[:REVIEW_PREVIEW_LENGTH],
     } for review in reviews]
 
 
