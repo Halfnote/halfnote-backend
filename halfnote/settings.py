@@ -93,12 +93,15 @@ DATABASES = {
     }
 }
 
-# Optional separate database for the discogs schema, so local dev can share the production catalog.
-# Ignored under `manage.py test`, which would otherwise create and drop a test database on that server.
+# In production the warehouse is in the main database. WAREHOUSE_DATABASE_URL is only for local dev, to read
+# the production warehouse. Never set it in production: the app would stop saving albums to the warehouse.
 WAREHOUSE_DB = 'default'
-if os.getenv('WAREHOUSE_DATABASE_URL') and 'test' not in sys.argv:
+local_dev_warehouse_url = os.getenv('WAREHOUSE_DATABASE_URL')
+# Tests would create and drop a test database on the production server.
+is_running_tests = 'test' in sys.argv
+if local_dev_warehouse_url and not is_running_tests:
     WAREHOUSE_DB = 'warehouse'
-    DATABASES['warehouse'] = dj_database_url.parse(os.environ['WAREHOUSE_DATABASE_URL'])
+    DATABASES['warehouse'] = dj_database_url.parse(local_dev_warehouse_url)
 DATABASE_ROUTERS = ['warehouse.router.WarehouseRouter']
 
 # Cache Configuration (Redis with Database fallback)
