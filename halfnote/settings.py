@@ -93,11 +93,8 @@ DATABASES = {
     }
 }
 
-# In production the warehouse is in the main database. WAREHOUSE_DATABASE_URL is only for local dev, to read
-# the production warehouse. Never set it in production: the app would stop saving albums to the warehouse.
 WAREHOUSE_DB = 'default'
 local_dev_warehouse_url = os.getenv('WAREHOUSE_DATABASE_URL')
-# Tests would create and drop a test database on the production server.
 is_running_tests = 'test' in sys.argv
 if local_dev_warehouse_url and not is_running_tests:
     WAREHOUSE_DB = 'warehouse'
