@@ -298,10 +298,10 @@ class ReviewSearchTests(SearchCase):
         self.me.following.add(self.kofi)
         now = timezone.now()
         lost = Album.objects.create(title='Lost Weekend', artist='X', discogs_id='1', cover_url='https://x/w.jpg')
-        other = Album.objects.create(title='Other', artist='Y', discogs_id='2')
+        other = Album.objects.create(title='Get Lost', artist='Y', discogs_id='2')
         self.first = Review.objects.create(album=lost, user=self.kofi, rating=7, headline='Fine', body='b' * 300, created_at=now - timedelta(days=2))
         self.second = Review.objects.create(album=lost, user=self.yara, rating=9, created_at=now - timedelta(days=1))
-        self.third = Review.objects.create(album=other, user=self.yara, headline='I lost it', body='nothing', created_at=now)
+        self.third = Review.objects.create(album=other, user=self.yara, headline='Comfort', body='nothing', created_at=now)
         ReviewLike.objects.create(user=self.me, review=self.first)
 
     def ids(self, q='lost', **params):
@@ -315,10 +315,14 @@ class ReviewSearchTests(SearchCase):
             'is_following': True, 'album': {'discogs_id': '1', 'title': 'Lost Weekend', 'cover_url': 'https://x/w.jpg'},
             'rating': 7, 'headline': 'Fine', 'body': 'b' * 200})
 
-    def test_matching_filters_and_sorts(self):
+    def test_the_words_in_a_review_are_not_searched(self):
+        self.assertEqual(self.ids('comfort'), [])
+        self.assertEqual(self.ids('mf'), [])
+        self.assertEqual(self.ids('nothing'), [])
+
+    def test_filters_and_sorts(self):
         first, second, third = self.first.id, self.second.id, self.third.id
         self.assertEqual(self.ids(), [first, second, third])
-        self.assertEqual(self.ids('nothing'), [])
         self.assertEqual(self.ids(filters='from_friends'), [first])
         self.assertEqual(self.ids(filters='rated_8'), [second])
         self.assertEqual(self.ids(sort='rating'), [second, first, third])
