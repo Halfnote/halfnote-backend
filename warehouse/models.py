@@ -1,7 +1,17 @@
 from django.contrib.postgres.fields import ArrayField
 from django.contrib.postgres.indexes import GinIndex
 from django.db import models
-from django.db.models.functions import Now
+from django.db.models.functions import Collate, Left, Now
+
+
+# Indexes store this expression. Django can't detect a change to the template, so changing it needs a migration that rebuilds them.
+class Clean(models.Func):
+    template = r"lower(regexp_replace(normalize(translate(%(expressions)s, '‘’', ''''''), NFKD), '[\u0300-\u036f]', '', 'g'))"
+    output_field = models.TextField()
+
+
+def sort_key(field):
+    return Collate(Left(Clean(field), 100), 'C')
 
 
 class Album(models.Model):
@@ -41,6 +51,7 @@ class Song(models.Model):
 
     class Meta:
         db_table = 'discogs"."song'
+        indexes = [models.Index(sort_key('title'), name='song_title_prefix')]
 
 
 class Artist(models.Model):
