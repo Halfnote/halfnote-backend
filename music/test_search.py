@@ -188,7 +188,7 @@ class SongTitleSearchTests(SearchCase):
                        {'id': 2, 'title': 'Blur', 'artist_name': 'Blur', 'year': self.now.year},
                        {'id': 4, 'title': 'Evergreen', 'artist_name': 'X', 'year': 2000}])
         upsert_albums([{'id': 3, 'main_release_id': 9}])
-        upsert_songs({1: [track('A1', 'Green Light')], 2: [track('B1', 'Déjà Green')],
+        upsert_songs({1: [track('A1', 'Green Light')], 2: [track('B1', 'Green Déjà')],
                       3: [track('1', 'Green Untitled Album')], 4: [track('1', 'Green')]})
 
     def test_a_song_finds_its_album_once_after_title_matches(self):
@@ -196,7 +196,7 @@ class SongTitleSearchTests(SearchCase):
         body = self.get('green', type='albums').json()
         self.assertEqual([a['title'] for a in body['results']], ['Evergreen', 'Melodrama', 'Blur'])
         self.assertEqual((body['total'], body['counts']['albums']), (3, 3))
-        self.assertEqual(self.titles('deja'), ['Blur'])
+        self.assertEqual(self.titles('green deja'), ['Blur'])
         self.discogs.assert_not_called()
 
     def test_filters_and_sorts_include_song_matches(self):
@@ -213,9 +213,17 @@ class SongTitleSearchTests(SearchCase):
         self.assertEqual(self.titles('gr'), ['Melodrama'])
 
     def test_songs_that_start_with_the_query_come_first(self):
-        upsert_albums([{'id': 5, 'title': 'A', 'artist_name': 'X'}, {'id': 6, 'title': 'B', 'artist_name': 'X'}])
-        upsert_songs({5: [track('1', 'Say Hello')], 6: [track('1', 'Hello')]})
+        saved = Album.objects.create(title='A', artist='X', discogs_id='5')
+        Song.objects.create(album=saved, position='1', title='Say Hello', sort_order=1)
+        upsert_albums([{'id': 6, 'title': 'B', 'artist_name': 'X'}])
+        upsert_songs({6: [track('1', 'Hello')]})
         self.assertEqual(self.titles('hello'), ['B', 'A'])
+
+    def test_catalog_songs_match_only_from_the_start_of_the_title(self):
+        upsert_albums([{'id': 5, 'title': 'A', 'artist_name': 'X'}])
+        upsert_songs({5: [track('1', 'Say Hello')]})
+        self.assertEqual(self.titles('say hello'), ['A'])
+        self.assertEqual(self.titles('hello'), [])
 
     def test_a_slow_song_search_is_not_reported_as_no_albums(self):
         with patch('music.search.album_ids_by_song', slow_song_search):

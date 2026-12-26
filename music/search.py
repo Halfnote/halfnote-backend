@@ -178,12 +178,10 @@ def album_ids_by_song(search):
     if search.can_use_catalog:
         catalog = (
             warehouse.Song.objects
-            .annotate(search_text=Clean('title'), sort_text=sort_key('title'))
+            .annotate(sort_text=sort_key('title'))
             .values_list('album_id', flat=True))
         catalog_starting = catalog.filter(sort_text__startswith=search.query).order_by('sort_text')
-        catalog_containing = catalog.filter(search_text__contains=search.query)
         starting_with_query.update(str(album_id) for album_id in catalog_starting[:MAX_RESULTS])
-        containing_query.update(str(album_id) for album_id in catalog_containing[:MAX_RESULTS])
     return starting_with_query, containing_query - starting_with_query
 
 
@@ -240,19 +238,17 @@ def album_querysets(search):
     matches_phrase = Q(search_text__contains=search.catalog_query)
     matches_every_word = has_every_word('search_text', search.catalog_query)
 
-    def by_song(album_ids, song_rank):
-        catalog_ids = [album_id for album_id in album_ids if album_id.isdecimal()]
-        return (
-            catalog
-            .filter(id__in=catalog_ids)
-            .exclude(matches_every_word)
-            .annotate(match_rank=Value(song_rank)))
+    song_album_ids = [album_id for album_id in search.songs.starting_with_query if album_id.isdecimal()]
+    by_song = (
+        catalog
+        .filter(id__in=song_album_ids)
+        .exclude(matches_every_word)
+        .annotate(match_rank=Value(SONG_STARTS_WITH_QUERY_RANK)))
 
     querysets = [
         saved,
         catalog.filter(matches_phrase).annotate(match_rank=rank),
-        by_song(search.songs.starting_with_query, SONG_STARTS_WITH_QUERY_RANK),
-        by_song(search.songs.containing_query, SONG_CONTAINS_QUERY_RANK),
+        by_song,
     ]
     if matches_every_word != matches_phrase:
         by_every_word = catalog.filter(matches_every_word).exclude(matches_phrase)
