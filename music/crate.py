@@ -1,9 +1,14 @@
-from django.db.models import CharField, Q, Value
-from django.db.models.functions import MD5, Cast, Concat
+import random
 
-from .models import Album
+from django.db.models import Max, Q
+
+from warehouse import models as warehouse
+
+from .models import Review
 
 CRATE_SIZE = 50
+# Shuffling the whole warehouse is slow, so the crate looks up random IDs. Most have no album or no cover.
+RANDOM_ID_COUNT = 1000
 
 ALT_STYLES = ['Indie Rock', 'Alternative Rock', 'Post-Punk', 'Shoegaze', 'Dream Pop', 'Lo-Fi', 'Emo', 'Experimental']
 
@@ -34,11 +39,20 @@ def split(total, weights):
 
 
 def crate_albums(user, day):
-    # Sorting by a per-(user, day, album) hash gives a shuffle that stays put: dropping one
-    # album (the user reviewed it) leaves every other album's position unchanged.
-    score = MD5(Concat(Value(f'{user.id}:{day.isoformat()}:'), Cast('id', CharField())))
-    return (Album.objects.filter(in_crate_pool=True)
-            .exclude(Q(cover_url='') | Q(cover_url__isnull=True))
-            .exclude(reviews__user=user)
-            .annotate(score=score)
-            .order_by('score')[:CRATE_SIZE])
+    """Random warehouse albums. They stay the same all day, and reviewing one leaves the others in place."""
+    highest_id = warehouse.Album.objects.aggregate(Max('id'))['id__max'] or 0
+    shuffle = random.Random(f'{user.id}:{day.isoformat()}')
+    random_ids = shuffle.sample(range(1, highest_id + 1), min(RANDOM_ID_COUNT, highest_id))
+    album_by_id = (warehouse.Album.objects
+                   .filter(title__isnull=False)
+                   .exclude(Q(cover_url='') | Q(cover_url__isnull=True))
+                   .in_bulk(random_ids))
+    reviewed_ids = set(Review.objects.filter(user=user).values_list('album__discogs_id', flat=True))
+    albums = [album_by_id[id] for id in random_ids if id in album_by_id and str(id) not in reviewed_ids]
+    return [{
+        'discogs_id': str(album.id),
+        'title': album.title,
+        'artist': album.artist_name or '',
+        'year': album.year,
+        'cover_url': album.cover_url,
+    } for album in albums[:CRATE_SIZE]]
