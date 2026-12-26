@@ -4,6 +4,7 @@ import time
 from typing import List, Dict, Optional, Any
 from django.conf import settings
 from django.core.cache import cache
+from django.db import transaction
 from django.utils import timezone
 from rest_framework.exceptions import APIException
 
@@ -191,14 +192,15 @@ class ExternalMusicService:
 
             # Use release data if available, otherwise use master data
             data = release_data or master_data
+            master_or_release = master_data or release_data
 
             # Get the main artist name
             artist_name = "Unknown Artist"
             artist_id = None
-            if 'artists' in data and data['artists']:
-                raw_artist_name = data['artists'][0].get('name', "Unknown Artist")
+            if master_or_release.get('artists'):
+                raw_artist_name = master_or_release['artists'][0].get('name', "Unknown Artist")
                 artist_name = self._clean_artist_name(raw_artist_name)
-                artist_id = data['artists'][0].get('id')
+                artist_id = master_or_release['artists'][0].get('id')
 
             # Get the tracklist with more details
             tracklist = []
@@ -250,12 +252,12 @@ class ExternalMusicService:
                     })
 
             album_data = {
-                'title': data.get('title', ''),
+                'title': master_or_release.get('title', ''),
                 'artist': artist_name,
                 'artist_id': artist_id,
-                'year': data.get('year', ''),
-                'genres': data.get('genres', []),
-                'styles': data.get('styles', []),
+                'year': master_or_release.get('year', ''),
+                'genres': master_or_release.get('genres', []),
+                'styles': master_or_release.get('styles', []),
                 'cover_image': '',
                 'discogs_id': discogs_id,
                 'main_release_id': master_data and master_data.get('main_release'),
@@ -362,6 +364,7 @@ def album_details(discogs_id):
     }
 
 
+@transaction.atomic(using=settings.WAREHOUSE_DB)
 def save_album(album_id, details):
     cover = {'cover_url': details['cover_image'], 'cover_checked_at': timezone.now()} if details['cover_image'] else {}
     upsert_albums([{

@@ -5,17 +5,20 @@ from math import ceil
 from pathlib import Path
 from unittest import mock
 
+import requests
+from django.core.management import CommandError, call_command
 from django.db import connection
 from django.db.models.functions import Now
-from django.test import SimpleTestCase, TestCase
+from django.test import SimpleTestCase, TestCase, TransactionTestCase
 
 import xml.etree.ElementTree as ET
 
 from warehouse import covers, dump, store, sync
-from warehouse.models import Album, Song, SyncRun
+from warehouse.models import Album, Artist, Song, SyncRun, sort_key
 
 FIXTURES = Path(__file__).parent / 'fixtures'
 DEC = date(2026, 12, 1)
+JAN = date(2027, 1, 1)
 OLD = datetime(2000, 1, 1, tzinfo=timezone.utc)
 KEPT = {169944, 267770, 324986, 15165, 55259, 1160774}
 COVER = 'https://i.discogs.com/cover.jpg'
@@ -28,6 +31,16 @@ MASTER = {'id': 33013, 'title': 'Loveless', 'year': 1991, 'artist_id': 7, 'artis
 def song(position, title):
     return {'position': position, 'title': title, 'sort_order': 0, 'duration_seconds': None,
             'artists': [], 'credits': []}
+
+
+class SongTitleIndexTests(TestCase):
+    def test_a_search_for_the_start_of_a_title_uses_the_index(self):
+        store.upsert_songs({1: [song('A1', 'Déjà Vu'), song('A2', 'Not Déjà Vu')]})
+        songs = Song.objects.annotate(sort_text=sort_key('title')).filter(sort_text__startswith='deja').order_by('sort_text')
+        self.assertEqual([s.title for s in songs], ['Déjà Vu'])
+        with connection.cursor() as cursor:
+            cursor.execute('SET LOCAL enable_seqscan = off')
+        self.assertIn('song_title_prefix', songs.explain())
 
 
 class StoreTests(TestCase):
@@ -94,6 +107,32 @@ class SyncTests(TestCase):
         fetch.assert_not_called()
         fill_covers.assert_not_called()
 
+    def test_next_month_adds_missing_albums_and_leaves_saved_ones_alone(self):
+        run(DEC)
+        missing_album = Album.objects.get(id=169944)
+        song_count = Song.objects.filter(album_id=missing_album.id).count()
+        Album.objects.filter(id=missing_album.id).delete()
+        Song.objects.filter(album_id=missing_album.id).delete()
+        Artist.objects.filter(id=missing_album.artist_id).delete()
+        Album.objects.update(title='Saved in December')
+        Artist.objects.update(name='Saved in December')
+        saved_artist_count = Artist.objects.count()
+        nameless_artist = Artist.objects.first()
+        Artist.objects.filter(id=nameless_artist.id).update(name=None)
+        unfinished_album = Album.objects.exclude(id=missing_album.id).first()
+        Album.objects.filter(id=unfinished_album.id).update(main_release_id=None)
+
+        with mock.patch('warehouse.store.upsert_songs', wraps=store.upsert_songs) as upsert_songs:
+            run(JAN)
+
+        self.assertEqual(set(upsert_songs.call_args.args[0]), {missing_album.id, unfinished_album.id})
+        self.assertEqual(Album.objects.get(id=missing_album.id).title, missing_album.title)
+        self.assertEqual(Song.objects.filter(album_id=missing_album.id).count(), song_count)
+        self.assertTrue(Artist.objects.filter(id=missing_album.artist_id).exists())
+        self.assertEqual(Album.objects.filter(title='Saved in December').count(), len(KEPT) - 1)
+        self.assertIsNotNone(Artist.objects.get(id=nameless_artist.id).name)
+        self.assertEqual(Artist.objects.filter(name='Saved in December').count(), saved_artist_count - 1)
+
     def test_interrupted_run_resumes_after_last_finished_batch(self):
         real, calls = store.upsert_songs, []
 
@@ -115,6 +154,22 @@ class SyncTests(TestCase):
         written = [r['id'] for c in albums.call_args_list for r in c.args[0] if 'main_release_id' in r]
         self.assertEqual(sorted(written), sorted(KEPT - {169944, 267770}))
         self.assertIsNotNone(SyncRun.objects.get().finished_at)
+
+
+class DroppedConnectionTests(TransactionTestCase):
+    def test_run_survives_a_connection_dropped_while_reading(self):
+        read_records = dump.records
+
+        def drop_connection_then_read(stream):
+            connection.connection.close()
+            yield from read_records(stream)
+
+        with mock.patch('warehouse.dump.records', drop_connection_then_read):
+            run(DEC)
+            run(JAN)
+
+        self.assertEqual(set(Album.objects.values_list('id', flat=True)), KEPT)
+        self.assertEqual(SyncRun.objects.exclude(finished_at=None).count(), 2)
 
 
 class DumpTests(SimpleTestCase):
@@ -185,3 +240,97 @@ class CoverTests(TestCase):
         self.requests.clear()
         covers.run()
         self.assertEqual(self.requests, [])
+
+
+class NewAlbumsTests(TestCase):
+    def setUp(self):
+        self.search_result_pages, self.page_count_by_year, self.discogs_records = [], {}, {}
+        self.searches, self.detail_calls = [], []
+        self.today = datetime(2026, 12, 25, tzinfo=timezone.utc)
+        self.wait_for_budget = mock.patch(
+            'warehouse.management.commands.add_new_albums.wait_for_discogs_budget').start()
+        mock.patch('music.services.requests.get', side_effect=self.discogs).start()
+        mock.patch('django.utils.timezone.now', side_effect=lambda: self.today).start()
+        self.addCleanup(mock.patch.stopall)
+
+    def discogs(self, url, params, **kwargs):
+        endpoint = url.removeprefix('https://api.discogs.com/')
+        if endpoint == 'database/search':
+            self.searches.append(params)
+            pages = self.page_count_by_year.get(params['year'], 1)
+            results = dict(enumerate(self.search_result_pages, start=1)).get(params['page'], [])
+            return response({'pagination': {'pages': pages}, 'results': results})
+        self.detail_calls.append(endpoint)
+        record = self.discogs_records.get(endpoint)
+        if record is None:
+            raise requests.HTTPError('404 Not Found', response=mock.Mock(status_code=404))
+        if isinstance(record, Exception):
+            raise record
+        return response(record)
+
+    def add_to_discogs(self, album_id, track_title='Loomer', album_type='Album'):
+        self.discogs_records[f'masters/{album_id}'] = {'main_release': album_id * 10, 'title': 'Loveless'}
+        self.discogs_records[f'releases/{album_id * 10}'] = {
+            'formats': [{'descriptions': [album_type]}],
+            'tracklist': [{'position': 'A1', 'title': track_title}],
+        }
+
+    def add_new_albums(self):
+        output = io.StringIO()
+        try:
+            call_command('add_new_albums', stdout=output, stderr=output)
+        except CommandError as error:
+            return output.getvalue().splitlines(), str(error)
+        return output.getvalue().splitlines(), None
+
+    def test_saves_only_new_albums_and_reports_failures(self):
+        Album.objects.create(id=1, title='Saved')
+        Album.objects.create(id=6, title=None)
+        compilation = {'id': 2, 'format': ['CD', 'Album', 'Compilation']}
+        albums = [{'id': album_id, 'format': ['Vinyl', 'Album']} for album_id in (1, 3, 4, 5, 6)]
+        self.search_result_pages = [[compilation, *albums[:3]], albums[3:]]
+        self.page_count_by_year = {2026: 2}
+        self.discogs_records['masters/3'] = requests.Timeout('Discogs timed out')
+        self.add_to_discogs(5, album_type='Single')
+        self.add_to_discogs(6)
+
+        output, error = self.add_new_albums()
+
+        self.assertEqual(output, ['album 3 failed: Discogs timed out', 'album 4 failed: Discogs returned no details'])
+        self.assertEqual(error, 'new albums: 1 saved, 2 failed')
+        self.assertEqual(set(Album.objects.values_list('id', flat=True)), {1, 6})
+        self.assertEqual(list(Song.objects.values_list('album_id', 'title')), [(6, 'Loomer')])
+        self.assertEqual(self.detail_calls, ['masters/3', 'masters/4', 'releases/4', 'masters/5', 'releases/50',
+                                             'masters/6', 'releases/60'])
+        search_wait, album_wait = mock.call(1, limit=40), mock.call(2, limit=40)
+        self.assertEqual(self.wait_for_budget.mock_calls, [search_wait] * 2 + [album_wait] * 4)
+
+    def test_reads_up_to_3_pages_and_adds_last_year_in_january(self):
+        self.page_count_by_year = {2026: 5, 2027: 1}
+        self.assertEqual(self.add_new_albums(), (['new albums: 0 saved, 0 failed'], None))
+        self.assertEqual([(search['year'], search['page']) for search in self.searches],
+                         [(2026, 1), (2026, 2), (2026, 3)])
+        self.assertEqual(self.searches[0], {'type': 'master', 'format': 'Album', 'year': 2026, 'sort': 'date_added',
+                                            'sort_order': 'desc', 'per_page': 100, 'page': 1})
+
+        self.searches.clear()
+        self.today = datetime(2027, 1, 1, tzinfo=timezone.utc)
+        self.add_new_albums()
+        self.assertEqual([(search['year'], search['page']) for search in self.searches],
+                         [(2027, 1), (2026, 1), (2026, 2), (2026, 3)])
+
+        self.searches.clear()
+        self.today = datetime(2027, 2, 1, tzinfo=timezone.utc)
+        self.add_new_albums()
+        self.assertEqual([(search['year'], search['page']) for search in self.searches], [(2027, 1)])
+
+    def test_failed_search_fails_the_command(self):
+        with mock.patch('music.services.requests.get', side_effect=requests.Timeout), \
+                self.assertRaises(requests.Timeout):
+            self.add_new_albums()
+
+    def test_album_is_not_saved_without_its_songs(self):
+        self.search_result_pages = [[{'id': 1, 'format': ['Album']}]]
+        self.add_to_discogs(1, track_title='Postgres rejects \x00')
+        self.assertEqual(self.add_new_albums()[1], 'new albums: 0 saved, 1 failed')
+        self.assertFalse(Album.objects.exists())

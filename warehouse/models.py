@@ -1,5 +1,5 @@
 from django.contrib.postgres.fields import ArrayField
-from django.contrib.postgres.indexes import GinIndex, OpClass
+from django.contrib.postgres.indexes import GinIndex
 from django.db import models
 from django.db.models.functions import Collate, Left, Now
 
@@ -51,10 +51,7 @@ class Song(models.Model):
 
     class Meta:
         db_table = 'discogs"."song'
-        indexes = [
-            GinIndex(OpClass(Clean('title'), name='gin_trgm_ops'), name='song_title_trgm'),
-            models.Index(sort_key('title'), name='song_title_prefix'),
-        ]
+        indexes = [models.Index(sort_key('title'), name='song_title_prefix')]
 
 
 class Artist(models.Model):
