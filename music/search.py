@@ -340,14 +340,13 @@ def review_querysets(search):
     reviews = (
         Review.objects
         .select_related('user', 'album')
-        .annotate(album_text=title_and_artist('album__title', 'album__artist'), headline_text=Clean('headline'))
-        .filter(has_every_word('album_text', search.query) | Q(headline_text__contains=search.query))
+        .annotate(album_text=title_and_artist('album__title', 'album__artist'))
+        .filter(has_every_word('album_text', search.query))
         .annotate(
             sort_title=sort_key('album__title'),
             sort_artist=sort_key('album__artist'),
-            sort_headline=sort_key('headline'),
             popularity=Count('likes'),
-            match_rank=match_rank(search.query, 'sort_title', 'sort_artist', 'sort_headline'),
+            match_rank=match_rank(search.query, 'sort_title', 'sort_artist'),
             is_following=Exists(search.user.following.filter(pk=OuterRef('user')))))
     if 'from_friends' in search.filters:
         reviews = reviews.filter(is_following=True)
