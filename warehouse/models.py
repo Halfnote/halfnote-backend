@@ -36,6 +36,7 @@ class Album(models.Model):
         indexes = [
             GinIndex(fields=['search_text'], opclasses=['gin_trgm_ops'], name='album_search_text_trgm'),
             models.Index(fields=['artist_id'], name='album_artist_id'),
+            models.Index(sort_key('title'), name='album_title_prefix'),
         ]
 
 
