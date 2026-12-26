@@ -1254,7 +1254,7 @@ For optimal performance in production, configure Redis Cloud:
 ### Music & Album Endpoints
 | Method | Endpoint | Description | Auth Required |
 |--------|----------|-------------|---------------|
-| GET | `/api/search/?q={query}&type={all\|albums\|artists\|reviews\|lists\|people}&filters=&year=&sort=&page=` | Discover search with counts, filters and sorting. `SEARCH_TYPES` in `music/search.py` lists the filters and sorts for each type. Albums also match on song titles | Yes |
+| GET | `/api/search/?q={query}&type={all\|albums\|artists\|reviews\|lists\|people}&filters=&year=&sort=&page=` | Discover search with counts, filters and sorting. `counts` covers every type for `all`, and only the requested type otherwise. `SEARCH_TYPES` in `music/search.py` lists the filters and sorts for each type. Albums also match on song titles | Yes |
 | GET | `/api/music/search/?q={query}&type={q\|artist}` | Search albums: our database, then the warehouse, then Discogs | Yes |
 | GET | `/api/music/albums/{discogs_id}/` | Get album details | Yes |
 | GET | `/api/music/artists/{discogs_id}/` | Get artist page | No |
