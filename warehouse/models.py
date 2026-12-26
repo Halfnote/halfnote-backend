@@ -4,6 +4,7 @@ from django.db import models
 from django.db.models.functions import Collate, Left, Now
 
 
+# Indexes store this expression. Django can't detect a change to the template, so changing it needs a migration that rebuilds them.
 class Clean(models.Func):
     template = r"lower(regexp_replace(normalize(translate(%(expressions)s, '‘’', ''''''), NFKD), '[\u0300-\u036f]', '', 'g'))"
     output_field = models.TextField()

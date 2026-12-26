@@ -1,7 +1,8 @@
 from django.contrib.postgres.operations import AddIndexConcurrently
 from django.db import migrations, models
+from django.db.models.functions import Collate, Left
 
-from warehouse.models import sort_key
+from warehouse.models import Clean
 
 DROP_INDEX = 'DROP INDEX CONCURRENTLY IF EXISTS discogs.song_title_prefix'
 
@@ -20,7 +21,7 @@ class Migration(migrations.Migration):
         migrations.RunSQL(DROP_INDEX, DROP_INDEX),
         AddIndexConcurrently(
             model_name='song',
-            index=models.Index(sort_key('title'), name='song_title_prefix'),
+            index=models.Index(Collate(Left(Clean('title'), 100), 'C'), name='song_title_prefix'),
         ),
         migrations.RunSQL('ANALYZE discogs.song', migrations.RunSQL.noop),
         migrations.RunSQL('RESET statement_timeout', 'RESET statement_timeout'),
