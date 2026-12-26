@@ -14,7 +14,7 @@ from django.test import SimpleTestCase, TestCase, TransactionTestCase
 import xml.etree.ElementTree as ET
 
 from warehouse import covers, dump, store, sync
-from warehouse.models import Album, Artist, Song, SyncRun
+from warehouse.models import Album, Artist, Song, SyncRun, sort_key
 
 FIXTURES = Path(__file__).parent / 'fixtures'
 DEC = date(2026, 12, 1)
@@ -31,6 +31,16 @@ MASTER = {'id': 33013, 'title': 'Loveless', 'year': 1991, 'artist_id': 7, 'artis
 def song(position, title):
     return {'position': position, 'title': title, 'sort_order': 0, 'duration_seconds': None,
             'artists': [], 'credits': []}
+
+
+class SongTitleIndexTests(TestCase):
+    def test_a_search_for_the_start_of_a_title_uses_the_index(self):
+        store.upsert_songs({1: [song('A1', 'Déjà Vu'), song('A2', 'Not Déjà Vu')]})
+        songs = Song.objects.annotate(sort_text=sort_key('title')).filter(sort_text__startswith='deja').order_by('sort_text')
+        self.assertEqual([s.title for s in songs], ['Déjà Vu'])
+        with connection.cursor() as cursor:
+            cursor.execute('SET LOCAL enable_seqscan = off')
+        self.assertIn('song_title_prefix', songs.explain())
 
 
 class StoreTests(TestCase):
