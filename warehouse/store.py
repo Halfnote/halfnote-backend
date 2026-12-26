@@ -2,6 +2,7 @@ from django.conf import settings
 from django.db import connections, transaction
 from psycopg2.extras import Json, execute_values
 
+from warehouse.router import is_shared_catalog
 from warehouse.text import clean
 
 JSON_COLUMNS = {'credits', 'artists', 'name_variations', 'members', 'urls'}
@@ -21,20 +22,22 @@ def upsert_artists(rows):
 
 
 def upsert_songs(album_id_to_songs):
+    if is_shared_catalog():
+        return
     rows = [{'album_id': album_id, **s} for album_id, songs in album_id_to_songs.items() for s in songs]
     with transaction.atomic(using=settings.WAREHOUSE_DB), connections[settings.WAREHOUSE_DB].cursor() as c:
         _upsert('discogs.song', ['album_id', 'position'], rows, touch=False)
-        # Dev's login to the shared catalog has no DELETE permission.
-        if settings.WAREHOUSE_DB == 'default':
-            c.execute(
-                'DELETE FROM discogs.song s WHERE s.album_id = ANY(%s) AND NOT EXISTS '
-                '(SELECT 1 FROM unnest(%s::bigint[], %s::text[]) k(album_id, position) '
-                'WHERE k.album_id = s.album_id AND k.position = s.position)',
-                [list(album_id_to_songs), [r['album_id'] for r in rows], [r['position'] for r in rows]],
-            )
+        c.execute(
+            'DELETE FROM discogs.song s WHERE s.album_id = ANY(%s) AND NOT EXISTS '
+            '(SELECT 1 FROM unnest(%s::bigint[], %s::text[]) k(album_id, position) '
+            'WHERE k.album_id = s.album_id AND k.position = s.position)',
+            [list(album_id_to_songs), [r['album_id'] for r in rows], [r['position'] for r in rows]],
+        )
 
 
 def _upsert(table, key, rows, touch):
+    if is_shared_catalog():
+        return
     # Postgres rejects an upsert that hits the same key twice in one statement, and Discogs repeats track positions.
     rows = list({tuple(r[k] for k in key): r for r in rows}.values())
     if not rows:
