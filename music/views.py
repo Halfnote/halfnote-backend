@@ -578,7 +578,7 @@ def crate(request):
     day = request_day(request)
     if day is None:
         return Response({'error': 'date must be YYYY-MM-DD'}, status=400)
-    albums = list(crate_albums(request.user, day).values('discogs_id', 'title', 'artist', 'year', 'cover_url'))
+    albums = crate_albums(request.user, day)
     rated = with_average_ratings([{'id': album['discogs_id']} for album in albums])
     return Response({'albums': [{**album, 'average_rating': r['average_rating']} for album, r in zip(albums, rated)]})
 

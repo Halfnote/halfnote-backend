@@ -1099,16 +1099,21 @@ class CrateTests(TestCase):
     def setUp(self):
         self.user = User.objects.create_user(username='u', password='pw')
         self.client = client_for(self.user)
-        for i in range(60):
-            Album.objects.create(discogs_id=str(1000 + i), title=f'A{i}', artist='X', year=1990,
-                                 cover_url='https://example.com/c.jpg', in_crate_pool=True)
-        Album.objects.create(discogs_id='1', title='No cover', artist='X', cover_url='', in_crate_pool=True)
-        Album.objects.create(discogs_id='2', title='Not pooled', artist='X', cover_url='https://example.com/c.jpg')
+        upsert_albums([
+            {'id': 1, 'title': 'No cover', 'artist_name': 'X', 'year': 1990, 'cover_url': None},
+            {'id': 2, 'title': None, 'artist_name': 'X', 'year': 1990, 'cover_url': 'https://example.com/c.jpg'},
+            *({'id': id, 'title': f'A{id}', 'artist_name': 'X', 'year': 1990, 'cover_url': 'https://example.com/c.jpg'}
+              for id in range(3, 63)),
+        ])
+
+    def review(self, discogs_id, user, rating):
+        album = Album.objects.create(discogs_id=discogs_id, title='A', artist='X')
+        Review.objects.create(user=user, album=album, rating=rating)
 
     def ids(self, date='2026-12-13'):
         return [a['discogs_id'] for a in self.client.get(f'/api/music/crate/?date={date}').data['albums']]
 
-    def test_fifty_pool_albums_with_covers(self):
+    def test_fifty_warehouse_albums_with_titles_and_covers(self):
         ids = self.ids()
         self.assertEqual(len(ids), 50)
         self.assertFalse({'1', '2'} & set(ids))
@@ -1119,21 +1124,21 @@ class CrateTests(TestCase):
 
     def test_reviewing_a_card_removes_only_that_card(self):
         before = self.ids()
-        Review.objects.create(user=self.user, album=Album.objects.get(discogs_id=before[11]), rating=7)
+        self.review(before[11], self.user, 7)
         after = self.ids()
         self.assertNotIn(before[11], after)
         self.assertEqual(after[:49], before[:11] + before[12:])
         self.assertEqual(len(after), 50)
 
     def test_fewer_than_fifty_left(self):
-        for album in Album.objects.filter(in_crate_pool=True).exclude(cover_url='')[:15]:
-            Review.objects.create(user=self.user, album=album, rating=5)
+        for id in range(3, 18):
+            self.review(str(id), self.user, 5)
         self.assertEqual(len(self.ids()), 45)
 
     def test_card_shape_and_average_rating(self):
         first = self.ids()[0]
         other = User.objects.create_user(username='o', password='pw')
-        Review.objects.create(user=other, album=Album.objects.get(discogs_id=first), rating=8)
+        self.review(first, other, 8)
         card = self.client.get('/api/music/crate/?date=2026-12-13').data['albums'][0]
         self.assertEqual(card, {'discogs_id': first, 'title': card['title'], 'artist': 'X', 'year': 1990,
                                 'cover_url': 'https://example.com/c.jpg', 'average_rating': 8})
