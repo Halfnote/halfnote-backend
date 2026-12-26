@@ -82,6 +82,15 @@ def run(month=DEC):
     return fill_covers
 
 
+class SharedCatalogTests(TestCase):
+    def test_nothing_is_saved_to_a_shared_catalog(self):
+        with mock.patch('warehouse.store.is_shared_catalog', return_value=True):
+            store.upsert_albums([{**RELEASE, **MASTER}])
+            store.upsert_artists([{'id': 7, 'name': 'My Bloody Valentine'}])
+            store.upsert_songs({33013: [song('A1', 'Only Shallow')]})
+        self.assertFalse(Album.objects.exists() or Artist.objects.exists() or Song.objects.exists())
+
+
 class SyncTests(TestCase):
     def test_keeps_main_album_lp_ep_releases_with_master_fields(self):
         run()

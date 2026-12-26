@@ -1,4 +1,10 @@
 from django.conf import settings
+from django.db import DEFAULT_DB_ALIAS
+
+
+def is_shared_catalog():
+    """Whether local dev is reading another database's catalog, usually production's."""
+    return settings.WAREHOUSE_DB != DEFAULT_DB_ALIAS
 
 
 class WarehouseRouter:

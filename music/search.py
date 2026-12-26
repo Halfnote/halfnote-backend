@@ -3,7 +3,8 @@ import string
 from contextlib import contextmanager
 from typing import Callable, NamedTuple
 
-from django.db import DatabaseError, connection, transaction
+from django.conf import settings
+from django.db import DEFAULT_DB_ALIAS, DatabaseError, connections, transaction
 from django.db.models import (
     Avg, Case, Count, Exists, F, FloatField, IntegerField, OuterRef, Q, Subquery, TextField, Value, When)
 from django.db.models.functions import Cast, Coalesce, Concat, Lower, NullIf
@@ -17,6 +18,7 @@ from accounts.serializers import PersonSerializer
 from accounts.views import ranked_people
 from warehouse import models as warehouse
 from warehouse.models import Clean, sort_key
+from warehouse.router import is_shared_catalog
 from warehouse.text import clean, clean_like_postgres, without_marks
 
 from . import views
@@ -32,6 +34,7 @@ MAX_RESULTS = 1000
 MIN_QUERY_LENGTH = 2
 MIN_CATALOG_QUERY_LENGTH = 3
 QUERY_TIMEOUT = '500ms'
+SHARED_CATALOG_QUERY_TIMEOUT = '1000ms'
 REVIEW_PREVIEW_LENGTH = 200
 EVERY_WORD_RANK = 4
 SONG_STARTS_WITH_QUERY_RANK = 5
@@ -155,13 +158,27 @@ def by_followed_users(user):
 
 
 def is_saved(model, catalog_id):
+    # One query can't span two databases, so a shared catalog needs the saved IDs as values.
+    if is_shared_catalog():
+        saved_ids = model.objects.values_list('discogs_id', flat=True)
+        return Q(**{f'{catalog_id}__in': [int(saved_id) for saved_id in saved_ids if saved_id.isdecimal()]})
     return Exists(model.objects.filter(discogs_id=Cast(OuterRef(catalog_id), TextField())))
 
 
 @contextmanager
 def time_limited_queries():
-    with transaction.atomic(), connection.cursor() as cursor:
-        cursor.execute('SET LOCAL statement_timeout = %s', [QUERY_TIMEOUT])
+    with time_limited_database(DEFAULT_DB_ALIAS, QUERY_TIMEOUT):
+        if is_shared_catalog():
+            with time_limited_database(settings.WAREHOUSE_DB, SHARED_CATALOG_QUERY_TIMEOUT):
+                yield
+        else:
+            yield
+
+
+@contextmanager
+def time_limited_database(database, timeout):
+    with transaction.atomic(using=database), connections[database].cursor() as cursor:
+        cursor.execute('SET LOCAL statement_timeout = %s', [timeout])
         # Otherwise the capped catalog matches can differ between requests, so pages repeat or skip rows.
         cursor.execute('SET LOCAL synchronize_seqscans = off')
         yield
@@ -453,15 +470,46 @@ def count_matches(querysets):
     return min(MAX_RESULTS, sum(capped_counts))
 
 
-def fetch_page(search_type, search):
-    matches, *catalog = search_type.build_querysets(search)
+def capped_matches(catalog_matches, query):
     # Ranking every catalog match for a common word like "the" takes seconds. Rank only the first
     # titles that start with the query plus a capped set of other matches.
-    for catalog_matches in catalog:
-        starting_with_query = catalog_matches.filter(sort_text__startswith=search.query).order_by('sort_text')
-        matches = matches.union(starting_with_query[:MAX_RESULTS], catalog_matches[:MAX_RESULTS])
+    starting_with_query = catalog_matches.filter(sort_text__startswith=query).order_by('sort_text')
+    return starting_with_query[:MAX_RESULTS], catalog_matches[:MAX_RESULTS]
+
+
+def fetch_page(search_type, search):
+    saved, *catalog = search_type.build_querysets(search)
+    sort_fields = search_type.sorts[search.sort]
     first = (search.page - 1) * search.page_size
-    return search_type.build_rows(matches.order_by(*search_type.sorts[search.sort])[first:first + search.page_size])
+    end = first + search.page_size
+    if catalog and is_shared_catalog():
+        return search_type.build_rows(rows_from_two_databases(saved, catalog, search.query, sort_fields, end)[first:end])
+
+    matches = saved
+    for catalog_matches in catalog:
+        matches = matches.union(*capped_matches(catalog_matches, search.query))
+    return search_type.build_rows(matches.order_by(*sort_fields)[first:end])
+
+
+def rows_from_two_databases(saved, catalog, query, sort_fields, row_limit):
+    capped_catalog = [matches for catalog_matches in catalog for matches in capped_matches(catalog_matches, query)]
+    catalog_matches = capped_catalog[0].union(*capped_catalog[1:])
+    rows = [
+        *saved.order_by(*sort_fields)[:row_limit],
+        *catalog_matches.order_by(*sort_fields)[:row_limit],
+    ]
+    return sort_rows(rows, sort_fields)
+
+
+def sort_rows(rows, sort_fields):
+    """Sort like Postgres does. Every descending field with empty values puts them last."""
+    for sort_field in reversed(sort_fields):
+        if isinstance(sort_field, str):
+            name, is_descending = sort_field.removeprefix('-'), sort_field.startswith('-')
+        else:
+            name, is_descending = sort_field.expression.name, sort_field.descending
+        rows = sorted(rows, key=lambda row: (row[name] is not None, row[name]), reverse=is_descending)
+    return rows
 
 
 def search_database(search_type, search, is_visible):

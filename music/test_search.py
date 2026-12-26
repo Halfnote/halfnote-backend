@@ -239,6 +239,30 @@ class SongTitleSearchTests(SearchCase):
         self.discogs.assert_not_called()
 
 
+class SharedCatalogSearchTests(SearchCase):
+    def test_a_shared_catalog_gives_the_same_results_as_one_database(self):
+        for number in range(1, 13):
+            saved = Album.objects.create(title=f'Love {number}', artist='Zed', discogs_id=str(number), year=2000 + number if number % 3 else None)
+            if number % 2:
+                Review.objects.create(album=saved, user=self.me, rating=number % 10 + 1)
+            Artist.objects.create(name=f'Lover {number}', discogs_id=str(number))
+        upsert_albums([{'id': number, 'title': f'Love {number}' if number % 2 else f'My Love {number}', 'artist_name': 'Zed',
+                        'year': 1990 + number if number % 5 else None} for number in range(6, 40)])
+        upsert_albums([{'id': 50, 'title': 'Other', 'artist_name': 'Zed', 'year': 1999}])
+        upsert_songs({50: [track('A1', 'Love Song')]})
+        upsert_artists([{'id': number, 'name': f'Lover {number}'} for number in range(6, 40)])
+
+        for type, page_count in {'albums': 3, 'artists': 2, 'all': 1}.items():
+            for sort in SEARCH_TYPES[type].sorts if type in SEARCH_TYPES else ['best']:
+                for page in range(1, page_count + 1):
+                    with self.subTest(type=type, sort=sort, page=page):
+                        one_database = self.get('love', type=type, sort=sort, page=page).json()
+                        with patch('music.search.is_shared_catalog', return_value=True):
+                            shared_catalog = self.get('love', type=type, sort=sort, page=page).json()
+                        self.assertEqual(shared_catalog, one_database)
+                        self.assertEqual(one_database['errors'], [])
+
+
 class ArtistSearchTests(SearchCase):
     def setUp(self):
         super().setUp()
