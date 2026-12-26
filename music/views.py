@@ -35,7 +35,8 @@ from .crate import crate_albums
 from .onboarding import ONBOARDING_DISCOGS_IDS
 from .services import DiscogsUnavailable, album_details, artist_details, discogs_budget_left, discogs_headers
 from warehouse import models as warehouse
-from warehouse.text import clean
+from warehouse.models import sort_key
+from warehouse.text import clean, clean_like_postgres
 
 User = get_user_model()
 
@@ -89,6 +90,7 @@ class SearchThrottle(UserRateThrottle):
 
 LOCAL_RESULTS_LIMIT = 10
 ARTIST_MATCHES = 5
+MAX_SCORED_MATCHES = 300
 
 
 def with_average_ratings(results):
@@ -118,22 +120,45 @@ def search_local_albums(query, search_type='q'):
     } for a in albums]
 
 
-def warehouse_matches(model, query):
+def by_similarity(query):
+    return TrigramWordSimilarity(query, 'search_text').desc(), TrigramSimilarity('search_text', query).desc()
+
+
+def warehouse_artists(query):
     # Trigram indexes can't serve queries shorter than 3 characters.
     if len(query) < 3:
-        return model.objects.none()
+        return warehouse.Artist.objects.none()
     query = clean(query)
-    return (model.objects.filter(search_text__trigram_word_similar=query)
-            .order_by(TrigramWordSimilarity(query, 'search_text').desc(), TrigramSimilarity('search_text', query).desc()))
+    return warehouse.Artist.objects.filter(search_text__trigram_word_similar=query).order_by(*by_similarity(query))
+
+
+def warehouse_album_ids_to_score(query):
+    # A common word matches thousands of albums, and reading them all from disk takes seconds.
+    albums = warehouse.Album.objects.filter(title__isnull=False)
+    starting_with_query = (albums.annotate(sort_text=sort_key('title'))
+                           .filter(sort_text__startswith=clean_like_postgres(query)).order_by('sort_text'))
+    containing_query = albums.filter(search_text__trigram_word_similar=clean(query))
+    return {
+        *starting_with_query.values_list('id', flat=True)[:MAX_SCORED_MATCHES],
+        *containing_query.values_list('id', flat=True)[:MAX_SCORED_MATCHES],
+    }
+
+
+def best_warehouse_albums(query):
+    # Trigram indexes can't serve queries shorter than 3 characters.
+    if len(query) < 3:
+        return warehouse.Album.objects.none()
+    return (warehouse.Album.objects.filter(id__in=warehouse_album_ids_to_score(query))
+            .order_by(*by_similarity(clean(query))))
 
 
 def search_warehouse_albums(query, search_type='q'):
     if search_type == 'artist':
-        artists = list(warehouse_matches(warehouse.Artist, query).values_list('id', flat=True)[:ARTIST_MATCHES])
+        artists = list(warehouse_artists(query).values_list('id', flat=True)[:ARTIST_MATCHES])
         albums = sorted(warehouse.Album.objects.filter(artist_id__in=artists, title__isnull=False),
                         key=lambda a: (artists.index(a.artist_id), -(a.year or 0)))
     else:
-        albums = warehouse_matches(warehouse.Album, query).filter(title__isnull=False)
+        albums = best_warehouse_albums(query)
     return [{
         'id': a.id,
         'title': a.title,
