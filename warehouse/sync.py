@@ -8,7 +8,7 @@ from django.conf import settings
 from django.db import connections, transaction
 from django.utils import timezone
 
-from warehouse import covers, dump, photos, store
+from warehouse import covers, dump, store
 from warehouse.models import Album, Artist, SyncRun
 
 BATCH = 5000
@@ -16,7 +16,7 @@ LOG_EVERY = 1_000_000
 MAX_WAIT = 15 * 60
 RECONNECTS = 5
 HEADERS = {'User-Agent': 'HalfnoteApp/1.0'}
-STEPS = ['releases', 'masters', 'artists', 'covers', 'photos']
+STEPS = ['releases', 'masters', 'artists', 'covers']
 
 
 def fetch(name):
@@ -69,7 +69,7 @@ class Download(io.RawIOBase):
 
 def run(month):
     state = SyncRun.objects.filter(dump_date=month).first()
-    if state and state.finished_at and state.step == STEPS[-1]:
+    if state and state.finished_at:
         print(f'{month:%Y-%m} already finished', flush=True)
         return
     prefix = f'discogs_{month:%Y%m%d}_'
@@ -87,8 +87,6 @@ def run(month):
         print(f'{step}: starting after id {state.last_id}', flush=True)
         if step == 'covers':
             covers.run()
-        elif step == 'photos':
-            photos.run()
         else:
             stream = fetch(prefix + f'{step}.xml.gz')
             if stream is None:
