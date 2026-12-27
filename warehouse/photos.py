@@ -1,4 +1,3 @@
-from django.core.management.base import BaseCommand
 from django.utils import timezone
 
 from music.models import Artist as AppArtist
@@ -10,25 +9,22 @@ LOG_EVERY = 1000
 MAX_FAILURES_IN_A_ROW = 5
 
 
-class Command(BaseCommand):
-    help = "Add photos to catalog artists we haven't checked yet, resuming where the last run stopped."
-
-    def handle(self, *args, **options):
-        artist_ids = unchecked_artist_ids()
+def run():
+    artist_ids = unchecked_artist_ids()
+    failures_in_a_row = 0
+    for position, artist_id in enumerate(artist_ids, start=1):
+        if position % LOG_EVERY == 1:
+            print(f'photos: artist {position:,}/{len(artist_ids):,}', flush=True)
+        try:
+            photo_url = fetch_photo_url(artist_id)
+        except DiscogsUnavailable as error:
+            failures_in_a_row += 1
+            print(f'photos: artist {artist_id} failed: {error.__cause__}', flush=True)
+            if failures_in_a_row == MAX_FAILURES_IN_A_ROW:
+                raise
+            continue
         failures_in_a_row = 0
-        for position, artist_id in enumerate(artist_ids, start=1):
-            if position % LOG_EVERY == 1:
-                print(f'photos: artist {position:,}/{len(artist_ids):,}', flush=True)
-            try:
-                photo_url = fetch_photo_url(artist_id)
-            except DiscogsUnavailable as error:
-                failures_in_a_row += 1
-                print(f'photos: artist {artist_id} failed: {error.__cause__}', flush=True)
-                if failures_in_a_row == MAX_FAILURES_IN_A_ROW:
-                    raise
-                continue
-            failures_in_a_row = 0
-            save_photo_url(artist_id, photo_url)
+        save_photo_url(artist_id, photo_url)
 
 
 def unchecked_artist_ids():
