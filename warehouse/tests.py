@@ -109,14 +109,20 @@ class SyncTests(TestCase):
         fetch.assert_not_called()
         fill_covers.assert_not_called()
 
-    def test_month_finished_before_the_photos_step_existed_still_gets_photos(self):
+    def test_month_finished_before_the_photos_step_existed_runs_only_photos_until_done(self):
         run()
         SyncRun.objects.update(step='covers')
-        with mock.patch('warehouse.sync._load') as load_dump:
-            fill_photos = run()
+        with mock.patch('warehouse.sync.fetch', fake_fetch(DEC)), \
+                mock.patch('warehouse.sync._load') as load_dump, \
+                mock.patch('warehouse.covers.run') as fill_covers, \
+                mock.patch('warehouse.photos.run', side_effect=[RuntimeError('killed'), None]) as fill_photos:
+            with self.assertRaises(RuntimeError):
+                sync.run(DEC)
+            sync.run(DEC)
+            sync.run(DEC)
         load_dump.assert_not_called()
-        fill_photos.assert_called_once_with()
-        run().assert_not_called()
+        fill_covers.assert_not_called()
+        self.assertEqual(fill_photos.call_count, 2)
 
     def test_next_month_adds_missing_albums_and_leaves_saved_ones_alone(self):
         run(DEC)
