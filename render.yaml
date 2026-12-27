@@ -2,12 +2,12 @@ services:
   - type: web
     name: halfnote-backend
     runtime: python
-    plan: free
+    plan: 0.5c-512mb
     region: virginia
     branch: main
     # Free plan has no pre-deploy hook, so migrations run during the build.
     buildCommand: pip install -r requirements.txt && python manage.py migrate && python manage.py setup_cache
-    startCommand: gunicorn halfnote.wsgi --bind 0.0.0.0:$PORT
+    startCommand: gunicorn halfnote.wsgi --bind 0.0.0.0:$PORT --threads 4
     healthCheckPath: /api/
     envVars:
       - key: DJANGO_SECRET_KEY
