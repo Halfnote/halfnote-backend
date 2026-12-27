@@ -13,7 +13,9 @@ from django.test import SimpleTestCase, TestCase, TransactionTestCase
 
 import xml.etree.ElementTree as ET
 
-from warehouse import covers, dump, store, sync
+from music.models import Artist as AppArtist
+from music.services import DiscogsUnavailable
+from warehouse import covers, dump, photos, store, sync
 from warehouse.models import Album, Artist, Song, SyncRun
 
 FIXTURES = Path(__file__).parent / 'fixtures'
@@ -77,9 +79,10 @@ def fake_fetch(month):
 
 
 def run(month=DEC):
-    with mock.patch('warehouse.sync.fetch', fake_fetch(month)), mock.patch('warehouse.covers.run') as fill_covers:
+    with mock.patch('warehouse.sync.fetch', fake_fetch(month)), mock.patch('warehouse.covers.run'), \
+            mock.patch('warehouse.photos.run') as fill_photos:
         sync.run(month)
-    return fill_covers
+    return fill_photos
 
 
 class SharedCatalogTests(TestCase):
@@ -105,6 +108,21 @@ class SyncTests(TestCase):
             sync.run(DEC)
         fetch.assert_not_called()
         fill_covers.assert_not_called()
+
+    def test_month_finished_before_the_photos_step_existed_runs_only_photos_until_done(self):
+        run()
+        SyncRun.objects.update(step='covers')
+        with mock.patch('warehouse.sync.fetch', fake_fetch(DEC)), \
+                mock.patch('warehouse.sync._load') as load_dump, \
+                mock.patch('warehouse.covers.run') as fill_covers, \
+                mock.patch('warehouse.photos.run', side_effect=[RuntimeError('killed'), None]) as fill_photos:
+            with self.assertRaises(RuntimeError):
+                sync.run(DEC)
+            sync.run(DEC)
+            sync.run(DEC)
+        load_dump.assert_not_called()
+        fill_covers.assert_not_called()
+        self.assertEqual(fill_photos.call_count, 2)
 
     def test_next_month_adds_missing_albums_and_leaves_saved_ones_alone(self):
         run(DEC)
@@ -239,6 +257,66 @@ class CoverTests(TestCase):
         self.requests.clear()
         covers.run()
         self.assertEqual(self.requests, [])
+
+
+class PhotoTests(TestCase):
+    def setUp(self):
+        self.discogs_artists, self.requested_ids = {}, []
+        self.wait_for_budget = mock.patch('warehouse.photos.wait_for_discogs_budget').start()
+        mock.patch('music.services.requests.get', side_effect=self.discogs).start()
+        self.addCleanup(mock.patch.stopall)
+
+    def discogs(self, url, **kwargs):
+        artist_id = int(url.removeprefix('https://api.discogs.com/artists/'))
+        self.requested_ids.append(artist_id)
+        artist = self.discogs_artists.get(artist_id)
+        if artist is None:
+            raise requests.HTTPError('404 Not Found', response=mock.Mock(status_code=404))
+        if isinstance(artist, Exception):
+            raise artist
+        return response(artist)
+
+    def add_artist(self, artist_id, discogs_artist):
+        store.upsert_artists([{'id': artist_id, 'name': f'Artist {artist_id}'}])
+        self.discogs_artists[artist_id] = discogs_artist
+
+    def test_saves_the_primary_photo_and_never_checks_an_artist_twice(self):
+        self.add_artist(1, {'images': [{'type': 'secondary', 'uri': 'https://x/other.jpg'}, {'type': 'primary', 'uri': COVER}]})
+        self.add_artist(2, {'images': []})
+        self.add_artist(3, None)
+        photos.run()
+        self.assertEqual(dict(Artist.objects.values_list('id', 'image_url')), {1: COVER, 2: None, 3: None})
+        self.assertEqual(Artist.objects.get(id=1).name, 'Artist 1')
+        self.assertEqual(self.wait_for_budget.mock_calls, [mock.call(1, limit=40)] * 3)
+        photos.run()
+        self.assertEqual(self.requested_ids, [1, 2, 3])
+
+    def test_artists_in_the_app_go_first_and_get_a_missing_photo(self):
+        for artist_id in (1, 2, 3):
+            self.add_artist(artist_id, {'images': [{'type': 'primary', 'uri': COVER}]})
+        AppArtist.objects.create(discogs_id='2', name='Has a photo', primary_image_url='https://x/kept.jpg')
+        AppArtist.objects.create(discogs_id='3', name='Has none')
+        photos.run()
+        self.assertEqual(self.requested_ids, [2, 3, 1])
+        self.assertEqual(dict(AppArtist.objects.values_list('discogs_id', 'primary_image_url')),
+                         {'2': 'https://x/kept.jpg', '3': COVER})
+
+    def test_failed_artist_is_skipped_and_retried_on_the_next_run(self):
+        self.add_artist(1, requests.Timeout('Discogs timed out'))
+        self.add_artist(2, {'images': []})
+        photos.run()
+        self.discogs_artists[1] = {'images': [{'type': 'primary', 'uri': COVER}]}
+        photos.run()
+        self.assertEqual(self.requested_ids, [1, 2, 1])
+        self.assertEqual(Artist.objects.get(id=1).image_url, COVER)
+
+    def test_stops_when_discogs_is_down(self):
+        for artist_id in range(1, 11):
+            self.add_artist(artist_id, requests.Timeout('Discogs timed out'))
+        with self.assertRaises(DiscogsUnavailable):
+            photos.run()
+        self.assertEqual(self.requested_ids, [1, 2, 3, 4, 5])
+        self.assertFalse(Artist.objects.exclude(image_checked_at=None).exists())
 
 
 class NewAlbumsTests(TestCase):

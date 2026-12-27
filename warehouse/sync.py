@@ -8,7 +8,7 @@ from django.conf import settings
 from django.db import connections, transaction
 from django.utils import timezone
 
-from warehouse import covers, dump, store
+from warehouse import covers, dump, photos, store
 from warehouse.models import Album, Artist, SyncRun
 
 BATCH = 5000
@@ -16,7 +16,7 @@ LOG_EVERY = 1_000_000
 MAX_WAIT = 15 * 60
 RECONNECTS = 5
 HEADERS = {'User-Agent': 'HalfnoteApp/1.0'}
-STEPS = ['releases', 'masters', 'artists', 'covers']
+STEPS = ['releases', 'masters', 'artists', 'covers', 'photos']
 
 
 def fetch(name):
@@ -69,7 +69,7 @@ class Download(io.RawIOBase):
 
 def run(month):
     state = SyncRun.objects.filter(dump_date=month).first()
-    if state and state.finished_at:
+    if state and not remaining_steps(state):
         print(f'{month:%Y-%m} already finished', flush=True)
         return
     prefix = f'discogs_{month:%Y%m%d}_'
@@ -79,14 +79,16 @@ def run(month):
     checksum.close()
     state = state or SyncRun.objects.create(dump_date=month, step=STEPS[0], last_id=0, started_at=timezone.now())
 
-    for step in STEPS[STEPS.index(state.step):]:
+    for step in remaining_steps(state):
         if state.step != step:
-            state.step, state.last_id = step, 0
+            state.step, state.last_id, state.finished_at = step, 0, None
             _close_idle_connection()
             state.save()
         print(f'{step}: starting after id {state.last_id}', flush=True)
         if step == 'covers':
             covers.run()
+        elif step == 'photos':
+            photos.run()
         else:
             stream = fetch(prefix + f'{step}.xml.gz')
             if stream is None:
@@ -96,6 +98,11 @@ def run(month):
     state.finished_at = timezone.now()
     state.save()
     print(f'{month:%Y-%m} finished', flush=True)
+
+
+def remaining_steps(state):
+    step_position = STEPS.index(state.step)
+    return STEPS[step_position + 1:] if state.finished_at else STEPS[step_position:]
 
 
 def _missing_rows(step, stream):
